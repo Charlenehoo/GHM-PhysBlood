@@ -285,6 +285,42 @@ net.Receive("ghmpb_hit", function()
 		G.DiagCount("net: hit too far away")
 		return
 	end
+	-- delegation point: a listener may return (ent, pos, dir) to map this hit onto
+	-- a clientside stand-in entity (First Person Body). Without return values
+	-- nothing changes.
+	---@class GHMPHitContext
+	---@field ent Entity
+	---@field pos Vector
+	---@field dir Vector
+	---@field dmg number
+	---@field dmgtype integer
+	---@field hg integer
+	---@field fatal boolean
+	---@field attacker Entity
+	---@field blastPos Vector|nil
+	---@field entIdx integer
+	local hit = {
+		ent = ent,
+		pos = pos,
+		dir = dir,
+		dmg = dmg,
+		dmgtype = dmgtype,
+		hg = hg,
+		fatal = fatal,
+		attacker = attacker,
+		blastPos = blastPos,
+		entIdx = entIdx
+	}
+	local overrideEnt, overridePos, overrideDir = hook.Run("ghmpb_hit_entity", hit)
+	if overrideEnt then
+		ent = overrideEnt
+	end
+	if overridePos then
+		pos = overridePos
+	end
+	if overrideDir then
+		dir = overrideDir
+	end
 	local ok, err = pcall(G.Wounds.OnHit, ent, pos, dir, dmg, dmgtype, hg, fatal, IsValid(attacker) and attacker or nil,
 		nil, blastPos, nil, entIdx)
 	if not ok then
@@ -300,6 +336,17 @@ net.Receive("ghmpb_death", function()
 	local entIdx = net.BytesLeft() >= 2 and net.ReadUInt(16) or 0
 	if not Enabled() then return end
 	if G.ZC and G.ZC.OnDeath and G.ZC.OnDeath(ent, bloodless) then return end
+	-- delegation point: a listener may migrate blood onto the dying entity or
+	-- return another entity for the death. Without a return value nothing changes.
+	---@class GHMPDeathContext
+	---@field ent Entity
+	---@field bloodless boolean
+	---@field entIdx integer
+	local death = { ent = ent, bloodless = bloodless, entIdx = entIdx }
+	local overrideDeath = hook.Run("ghmpb_death_entity", death)
+	if overrideDeath then
+		ent = overrideDeath
+	end
 	ent = Redirect(ent, entIdx)
 	if not IsValid(ent) then
 		if entIdx > 0 then
@@ -355,6 +402,12 @@ end)
 
 hook.Add("CreateClientsideRagdoll", "ghmpb_rag", function(ent, rag)
 	if not IsValid(rag) then return end
+	-- notification before the handover below; listeners may migrate blood that
+	-- is still keyed on a clientside stand-in entity onto the owner.
+	---@class GHMPRagContext
+	---@field ent Entity
+	---@field rag Entity
+	hook.Run("ghmpb_rag_entity", { ent = ent, rag = rag })
 	local idx = IsValid(ent) and ent:EntIndex() or 0
 	if IsValid(ent) then
 		local t = G.BloodTypeOf(ent)
