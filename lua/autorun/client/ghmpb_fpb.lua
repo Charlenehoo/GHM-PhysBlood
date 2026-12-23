@@ -19,26 +19,42 @@
 	The hand boundary is owned by FirstPersonBody:IsHandBone(player, bone), so the
 	blood addon does not duplicate FPB's hand-bone list.
 
-	PhysBlood emits four delegation points:
+	PhysBlood emits five delegation points:
 	  - ghmpb_hit_entity(hit): returns (ent, pos, dir); the tuple is all-or-nothing
 	  - ghmpb_death_entity(death): returns an override entity
 	  - ghmpb_rag_entity(ctx): notification before the ragdoll handover
 	  - ghmpb_history_body(ctx): returns the entity used for catch-up blood
+	  - ghmpb_impact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch,
+	    residue, bone, extra): an E.Impact call on a clientside prop or the local
+	    player, exposed so the FPB compat can replay its surface blood later
 
 	On fatal hits and death, blood keyed on the clientside props is moved back to
 	the player before the normal player -> ragdoll handover. fpbHands uses a
-	different model, so its E-domain textures cannot be transferred to the player
-	model; its wound/emitter data is remapped by bone name and merged by PhysBlood,
-	which keeps the bleeding on the ragdoll at the corresponding bones.
+	different model, so its E-domain textures cannot be transferred. Its wound,
+	emitter and hole records are remapped by bone name, and its surface blood is
+	regenerated on the player by replaying recorded E.Impact calls.
 
 	When the visible arm representation changes, FirstPersonBody emits
 	FirstPersonBody.HandBoneVisibilityChanged. This listener moves hand-bone
 	wounds/emitters and bullet holes (bone remapped by name) from change.source
-	to change.target. E-domain surface blood cannot cross between the two models:
-	the old FpbHands domain is dropped, while the Body domain stays on Body.
+	to change.target, then replays the recorded hand E.Impact calls that are not
+	already on the target. E-domain textures themselves cannot cross models: the
+	old FpbHands domain is dropped, while the Body domain stays on Body.
+
+	FirstPersonBody.FirstPersonActiveChanged migrates blood between the player and
+	the props covered by death, third person, observer mode or Config.Enabled.
+	Deactivation moves old Body/Hands data to the player before FPB clears them;
+	activation moves player blood to the new Body/Hands. E.Impact records are kept
+	for the player's current life and cleared on death; surface blood created
+	before recording, or through paths other than E.Impact, is not recoverable.
 ----------------------------------------------------------------------------]] --
 
 if SERVER then return end
+
+local MAX_IMPACT_RECORDS = 256
+
+local impactRecords = {}
+local replayingImpact = false
 
 local function seedType(target, player)
 	local G = GHMPB
@@ -62,6 +78,89 @@ local function rawHands()
 	local hands = fpb:GetHands()
 	return IsValid(hands) and hands or nil
 end
+
+local function clearImpactRecords()
+	for i = #impactRecords, 1, -1 do impactRecords[i] = nil end
+end
+
+local function copyExtra(extra)
+	if not extra then return nil end
+	local copy = {}
+	for k, v in pairs(extra) do copy[k] = v end
+	return copy
+end
+
+---@param target Entity
+---@param player Player
+local function replayHandImpacts(target, player)
+	local G = GHMPB
+	local U = G and G.U
+	local E = G and G.Entities
+	if not (IsValid(target) and IsValid(player) and U and U.EnsureBones and U.BoneToWorld and E and E.Impact) then return end
+	if #impactRecords == 0 then return end
+	if target ~= player then seedType(target, player) end
+	U.EnsureBones(target)
+	replayingImpact = true
+	local ok, err = pcall(function()
+		for _, rec in ipairs(impactRecords) do
+			if not rec.applied[target] then
+				local bone = target.LookupBone and target:LookupBone(rec.bone)
+				if bone then
+					local wpos, wnrm = U.BoneToWorld(target, bone, rec.lp, rec.ln)
+					if wpos and E.Impact(target, wpos, wnrm, rec.vel, rec.radius, rec.volume, rec.kind, rec.spin, rec.stretch,
+							rec.residue, bone, rec.extra) then
+						rec.applied[target] = true
+					end
+				end
+			end
+		end
+	end)
+	replayingImpact = false
+	if not ok then ErrorNoHalt("GHM PhysBlood FPB impact replay: " .. tostring(err) .. "\n") end
+end
+
+local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, bone, extra)
+	if replayingImpact then return end
+	local G = GHMPB
+	local U = G and G.U
+	local fpb = FirstPersonBody
+	local player = LocalPlayer()
+	if not (U and U.BoneToLocal and IsValid(ent) and IsValid(player) and player:Alive() and pos) then return end
+	local hands = rawHands()
+	local isHands = ent == hands and hands ~= nil
+	if not isHands and ent ~= rawBody() and ent ~= player then return end
+	if not bone then
+		if not U.NearestBone then return end
+		bone = U.NearestBone(ent, pos)
+	end
+	if not bone then return end
+	if not isHands then
+		if not (fpb and fpb.IsHandBoneStatic and fpb:IsHandBoneStatic(ent, bone)) then return end
+	end
+	local name = ent.GetBoneName and ent:GetBoneName(bone)
+	if not name or name == "__INVALIDBONE__" then return end
+	local lp, ln = U.BoneToLocal(ent, bone, pos, normal)
+	if not lp then return end
+	local rec = {
+		bone = name,
+		lp = Vector(lp),
+		ln = ln and Vector(ln) or nil,
+		vel = vel and Vector(vel) or nil,
+		radius = radiusU,
+		volume = volume,
+		kind = kind,
+		spin = spin,
+		stretch = stretch,
+		residue = residue,
+		extra = copyExtra(extra),
+		applied = setmetatable({}, { __mode = "k" }),
+	}
+	rec.applied[ent] = true
+	impactRecords[#impactRecords + 1] = rec
+	while #impactRecords > MAX_IMPACT_RECORDS do table.remove(impactRecords, 1) end
+end
+
+hook.Add("ghmpb_impact", "ghmpb_fpb", onGMBPImpact)
 
 local function canMap(ent)
 	if not IsValid(ent) or ent ~= LocalPlayer() or not ent:Alive() then return false end
@@ -271,25 +370,64 @@ local function clearHandsSource(source)
 	if E and E.domains and E.domains[source] and E.Remove then E.Remove(source) end
 end
 
-local function migrateFpbBlood(player)
+local function hasBloodData(ent)
+	local G = GHMPB
+	if not (G and IsValid(ent)) then return false end
+	if G.Entities and G.Entities.domains[ent] then return true end
+	if G.Wounds and G.Wounds.bodies and G.Wounds.bodies[ent] then return true end
+	if G.Holes and G.Holes.bodies and G.Holes.bodies[ent] then return true end
+	return false
+end
+
+local function syncImpactsAfterTransfer(source, target)
+	for _, rec in ipairs(impactRecords) do
+		rec.applied[target] = rec.applied[source] == true
+	end
+end
+
+local function migrateFpbBlood(player, clearRecords)
 	local G = GHMPB
 	if not (IsValid(player) and G and G.Render and G.Render.Transfer) then return end
+	-- Move the Body's E domain first. hand E is not transferred; it is replayed
+	-- after the hand W/H records have been merged into the player.
+	local body = rawBody()
+	if body and body ~= player and hasBloodData(body) then
+		local hadDomain = G.Entities and G.Entities.domains[body]
+		G.Render.Transfer(body, player, true)
+		if hadDomain and not G.Entities.domains[body] then syncImpactsAfterTransfer(body, player) end
+	end
 	local hands = rawHands()
 	if hands and hands ~= player then
 		local hasWounds = G.Wounds and G.Wounds.bodies[hands]
-		local hasDomain = G.Entities and G.Entities.domains[hands]
-		if hasWounds or hasDomain then
+		if hasBloodData(hands) then
 			if hasWounds then remapHandBody(player, hands) end
 			G.Render.Transfer(hands, player, true)
 		end
-		-- fpbHands uses the arms model, so E.Transfer cannot move its domain to
-		-- the player/ragdoll. Drop the leftover surface blood instead of leaving
-		-- it on the hands prop after death/respawn.
-		if G.Entities and G.Entities.domains[hands] and G.Entities.Remove then G.Entities.Remove(hands) end
 	end
-	local body = rawBody()
-	if body and body ~= player and ((G.Wounds and G.Wounds.bodies[body]) or (G.Entities and G.Entities.domains[body])) then
-		G.Render.Transfer(body, player, true)
+	replayHandImpacts(player, player)
+	-- fpbHands uses the arms model; its E domain is left on the prop after the
+	-- failed E.Transfer. Replayed hand impacts are already in the player's domain.
+	if hands and hands ~= player then clearHandsSource(hands) end
+	if clearRecords then clearImpactRecords() end
+end
+
+local function migratePlayerToFpb(player, body, hands)
+	local G = GHMPB
+	if not (IsValid(player) and IsValid(body) and G and G.Render and G.Render.Transfer) then return end
+	if body.ghmpbType == nil then seedType(body, player) end
+	if hasBloodData(player) then
+		local hadDomain = G.Entities and G.Entities.domains[player]
+		G.Render.Transfer(player, body, true)
+		if hadDomain and not G.Entities.domains[player] then syncImpactsAfterTransfer(player, body) end
+	end
+	if IsValid(hands) then
+		-- The Body and player share a model. Split the hand W/H records out of the
+		-- transferred Body data, then regenerate hand E on the arms model.
+		moveBodyBlood(body, hands, player, true)
+		moveHandHoles(body, hands, player, true)
+		replayHandImpacts(hands, player)
+	else
+		replayHandImpacts(body, player)
 	end
 end
 
@@ -301,7 +439,7 @@ local function onGMBHHitEntity(hit)
 	local ent = hit.ent
 	if not IsValid(ent) or ent ~= LocalPlayer() then return nil end
 	if hit.fatal then
-		migrateFpbBlood(ent)
+		migrateFpbBlood(ent, true)
 		return nil
 	end
 	if not canMap(ent) then return nil end
@@ -322,7 +460,7 @@ hook.Add("ghmpb_hit_entity", "ghmpb_fpb", onGMBHHitEntity)
 ---@return Entity? ent
 local function onGMBHDeathEntity(ctx)
 	local ent = ctx.ent
-	if IsValid(ent) and ent == LocalPlayer() then migrateFpbBlood(ent) end
+	if IsValid(ent) and ent == LocalPlayer() then migrateFpbBlood(ent, true) end
 	return nil
 end
 
@@ -331,7 +469,7 @@ hook.Add("ghmpb_death_entity", "ghmpb_fpb", onGMBHDeathEntity)
 ---@param ctx GHMPRagContext
 local function onGMBHRagEntity(ctx)
 	local ent = ctx.ent
-	if IsValid(ent) and ent == LocalPlayer() then migrateFpbBlood(ent) end
+	if IsValid(ent) and ent == LocalPlayer() then migrateFpbBlood(ent, true) end
 end
 
 hook.Add("ghmpb_rag_entity", "ghmpb_fpb", onGMBHRagEntity)
@@ -361,9 +499,24 @@ local function onFPBHandBoneVisibilityChanged(player, change)
 	local targetIsHands = change.hands ~= nil and target == change.hands
 	moveBodyBlood(source, target, player, targetIsHands)
 	moveHandHoles(source, target, player, targetIsHands)
+	replayHandImpacts(target, player)
 	-- The old FpbHands is about to be cleared by FPB; drop leftovers and its
 	-- untransferable E domain now.
 	if change.previousHands ~= nil and source == change.previousHands then clearHandsSource(source) end
 end
 
 hook.Add("FirstPersonBody.HandBoneVisibilityChanged", "ghmpb_fpb", onFPBHandBoneVisibilityChanged)
+
+---@param player Player
+---@param change FpbFirstPersonActiveChange
+local function onFPBFirstPersonActiveChanged(player, change)
+	if not IsValid(player) or player ~= LocalPlayer() or not change then return end
+	if change.active then
+		if not hasBloodData(player) then clearImpactRecords() end
+		migratePlayerToFpb(player, change.body, change.hands)
+		return
+	end
+	migrateFpbBlood(player, not player:Alive())
+end
+
+hook.Add("FirstPersonBody.FirstPersonActiveChanged", "ghmpb_fpb", onFPBFirstPersonActiveChanged)
