@@ -18,7 +18,7 @@
 	blood addon does not duplicate FPB's hand-bone list.
 
 	PhysBlood emits four delegation points:
-	  - ghmpb_hit_entity(hit): returns (ent, pos, dir)
+	  - ghmpb_hit_entity(hit): returns (ent, pos, dir); the tuple is all-or-nothing
 	  - ghmpb_death_entity(death): returns an override entity
 	  - ghmpb_rag_entity(ctx): notification before the ragdoll handover
 	  - ghmpb_history_body(ctx): returns the entity used for catch-up blood
@@ -197,7 +197,7 @@ local function onGMBHHitEntity(hit)
 	local body = bodyOf(ent)
 	if not IsValid(body) then return nil end
 	if not seedType(body, ent) then return nil end
-	return body
+	return body, hit.pos, hit.dir
 end
 
 hook.Add("ghmpb_hit_entity", "ghmpb_fpb", onGMBHHitEntity)
