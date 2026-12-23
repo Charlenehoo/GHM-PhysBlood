@@ -4,3 +4,6 @@ installer/README.txt text eol=crlf
 *.vcs binary
 *.dll binary
 *.png binary
+
+*.cmd text eol=crlf
+*.dds binary

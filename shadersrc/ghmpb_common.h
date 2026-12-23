@@ -162,7 +162,7 @@ float3 ghmpb_toSRGB(float3 c)
 float3 ghmpb_reflBoost(float3 lin)
 {
 	float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
-	return lin * (1.0 + 1.5 * smoothstep(0.6, 1.0, l));
+	return lin * (0.94 + 0.18 * smoothstep(0.6, 1.0, l));
 }
 
 // ------------------------------------------------------------------ blood optics
@@ -335,7 +335,13 @@ float4 ghmpb_muaWet4(float bloodType, float oxygen) { return ghmpb_muaWet4W(ghmp
 // (1.26.10c) the same with the fourth weight's spectrum given (ghmpb_otherWet4 of the pair's type from 3 up)
 float4 ghmpb_muaWet4WZ(float4 w, float oxygen, float4 z)
 {
-	return ghmpb_pick4(w, lerp(float4(12.0, 2.4 * 0.8, 28.0 * 5.0, 40.0 * 6.0), float4(8.0, 0.35 * 0.8, 24.0 * 5.0, 26.0 * 6.0), oxygen),
+	return ghmpb_pick4(w, lerp(
+#ifdef GHMPB_POOL_WET_RED
+        float4(15.8, 2.65, 140., 240.), float4(4.9, .145, 110., 156.),
+#else
+        float4(12.0, 2.4 * 0.8, 28.0 * 5.0, 40.0 * 6.0), float4(8.0, 0.35 * 0.8, 24.0 * 5.0, 26.0 * 6.0),
+#endif
+        oxygen),
 		float4(0.5, 0.42, 0.6, 20.0), float4(5.0, 8.0, 1.0, 9.0), z);
 }
 // reduced scattering mu_s' (mm^-1) per band

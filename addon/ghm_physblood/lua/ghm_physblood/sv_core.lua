@@ -41,7 +41,7 @@ local function Setup(ent)
 	local c = code
 	if c == nil then c = ent.ghmpbOrigBlood or eng end
 	local clsBt = G.ClassBloodType and G.ClassBloodType[ent:GetClass()]
-	local mdlBt = G.ModelBloodType and G.ModelBloodType(ent:GetModel())
+	local mdlBt = not ent:IsPlayer() and G.ModelBloodType and G.ModelBloodType(ent:GetModel())
 	if clsBt then
 		c = -10 - clsBt
 	elseif mdlBt and mdlBt ~= G.BLOOD_RED then
@@ -347,7 +347,24 @@ local function SweepBlastCorpses(origin, amount, attacker, ignoreEnt)
 	end
 end
 
-local function SendHit(ent, dmg, amount, fatal)
+local eventCounter = 0
+function G.PairEvent(ent, dmg, fromFlesh)
+    if not GHMFL then return end
+    local stamp = engine.TickCount()
+    local t = ent.ghmpbPairEvent
+    if t and t.tick == stamp and t.fromFlesh ~= fromFlesh and not t.used and t.damage == dmg then
+        t.used = true
+        t.damage = nil
+        return t.id
+    end
+    eventCounter = eventCounter % 4294967294 + 1
+    t = t or {}
+    t.id, t.tick, t.damage, t.fromFlesh, t.used = eventCounter, stamp, dmg, fromFlesh, false
+    ent.ghmpbPairEvent = t
+    return eventCounter
+end
+
+local function SendHit(ent, dmg, amount, fatal, pairID)
 	local dtype = dmg:GetDamageType()
 	if G.IsBloodlessDamage(dtype) then G.DiagCount("sv: bloodless damage (fire, shock, gas...)") return end
 	if G.IsDotTick(dmg) then G.DiagCount("sv: damage-over-time tick (no new wound)") return end
@@ -393,6 +410,7 @@ local function SendHit(ent, dmg, amount, fatal)
 	net.WriteBool(blast)
 	if blast then net.WriteVector(origin) end
 	net.WriteUInt(ent:EntIndex(), 16)
+	if pairID then net.WriteUInt(pairID,32) end
 	local rf = Send("ghmpb_hit", ent, pos, true)
 	G.DiagCount("sv: hit messages sent")
 	if G.Hist then G.Hist.OnHit(ent, pos, dir, amount, dtype, blast, fatal, rf) end
@@ -473,12 +491,13 @@ G.HitHookFns.EntityTakeDamage = function(ent, dmg)
 		ent.ghmpbPreHealth = isRag and RagHealth(ent) or ent:Health()
 		ent.ghmpbPreLivingRag = isRag
 		ent.ghmpbPendingDmg = Snap(dmg)
+        ent.ghmpbPendingDmg.pairID = G.PairEvent(ent,dmg,false)
 		ent.ghmpbPendingT = CurTime()
 		return
 	end
 	local amount = dmg:GetDamage()
 	if amount <= 0.5 then return end
-	SendHit(ent, dmg, amount, false)
+	SendHit(ent, dmg, amount, false, G.PairEvent(ent,dmg,false))
 end
 hook.Add("EntityTakeDamage", "ghmpb_hit", G.HitHookFns.EntityTakeDamage)
 
@@ -521,7 +540,7 @@ G.HitHookFns.PostEntityTakeDamage = function(ent, dmg, took)
 	local c = ent:WorldSpaceCenter()
 	local dp = dmg:GetDamagePosition()
 	local useDmg = (snap and (dp:IsZero() or dp:DistToSqr(c) < 0.5) and snap.pos and not snap.pos:IsZero() and snap.pos:DistToSqr(c) >= 0.5) and snap or dmg
-	SendHit(ent, useDmg, amount, fatal)
+	SendHit(ent, useDmg, amount, fatal, snap and snap.pairID)
 	if fatal and not ent:IsPlayer() then Death(ent) end
 end
 hook.Add("PostEntityTakeDamage", "ghmpb_hit", G.HitHookFns.PostEntityTakeDamage)
@@ -535,7 +554,7 @@ Death = function(ent)
 		ent.ghmpbPreHealth, ent.ghmpbPendingDmg, ent.ghmpbPreLivingRag = nil, nil, nil
 		local ok, err = pcall(function()
 			local amount = math.max(pdmg:GetDamage(), pre > 0 and pre or 0)
-			if amount > 0.5 then SendHit(ent, pdmg, amount, pre > 0) end
+			if amount > 0.5 then SendHit(ent, pdmg, amount, pre > 0, pdmg.pairID) end
 		end)
 		if not ok then ErrorNoHalt("[GHMPB] killing hit: " .. tostring(err) .. "\n") end
 	end
@@ -566,7 +585,7 @@ local function Handover(owner, rag, idx, bc)
 		bc = owner:GetNW2Int("ghmpb_blood", -2)
 		if obt == nil then
 			bc = DONT_BLEED
-		elseif obt ~= G.BLOOD_RED then
+		elseif owner:IsPlayer() or obt ~= G.BLOOD_RED then
 			bc = -10 - obt
 		elseif bc == -2 and owner.GetBloodColor then
 			bc = owner:GetBloodColor()

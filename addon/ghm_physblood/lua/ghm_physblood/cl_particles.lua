@@ -321,8 +321,10 @@ local emitter
 function P.Mist(pos, dir, amount, btype)
 	local d2 = pos:DistToSqr(EyePos())
 	if d2 > 2500 * 2500 or (d2 > 250 * 250 and not G.U.InViewPos(pos, 64)) then return end
-	if G.VAT and G.VAT.On and G.VAT.On() then
-		G.VAT.OnSpray(pos, dir, amount, btype)
+    if not G.cv.mist:GetBool() then return end
+    local rayMist=G.Lite and G.Lite.remix and G.Remix.Aerosol(pos,dir,145*amount,.65,amount,btype,false,1)
+    if G.VAT and G.VAT.On and G.VAT.On() then
+        if not rayMist then G.VAT.OnSpray(pos, dir, amount, btype) end
 		local n3d = math.Clamp(math.floor(2 + amount * 3), 2, 10)
 		for _ = 1, n3d do
 			local md = U.ConeDir(dir, 0.58)
@@ -331,7 +333,8 @@ function P.Mist(pos, dir, amount, btype)
 		end
 		if G.VAT.Ready and G.VAT.Ready("spray01") then return end
 	end
-	if not emitter or not emitter:IsValid() then emitter = ParticleEmitter(pos, false) end
+	if rayMist then return end
+    if not emitter or not emitter:IsValid() then emitter = ParticleEmitter(pos, false) end
 	if not emitter then return end
 	emitter:SetPos(pos)
 	-- (1.26.10c) the colour the shaders give this blood, of a fine spray (0.5 mm), lit by the game like the bursts
@@ -919,25 +922,29 @@ local ringCnt = {}
 local vpos = Vector()
 local MAX_DRAW = 7000
 
+function P.PrepareDrops()
+	if not dropMat and not (G.Lite and G.Lite.on) then
+		dropMat = G.GPU.Mat("drops", "drop_vs30", "drop_ps30", {
+			["$basetexture"] = "_rt_FullFrameFB", ["$linearread_basetexture"] = 1,
+			["$texture1"] = "env_cubemap", ["$linearread_texture1"] = 1,
+			["$tcsize0"] = 4, ["$tcsize1"] = 4, ["$depthtest"] = 1, ["$linearwrite"] = 1 })
+	end
+end
+
 function P.Draw()
 	local nat = G.Native and G.Native.Available() and G.cv.native:GetBool()
 	local count = nat and G.Native.Count() or #list
 	local runs = G.Runs and G.Runs.Count() or 0
 	if count == 0 and #P.hang == 0 and runs == 0 then return end
 	local lite = G.Lite and G.Lite.on
-	if not dropMat and not lite then
-		dropMat = G.GPU.Mat("drops", "drop_vs30", "drop_ps30", {
-			["$basetexture"] = "_rt_FullFrameFB", ["$linearread_basetexture"] = 1,
-			["$texture1"] = "env_cubemap", ["$linearread_texture1"] = 1,
-			["$tcsize0"] = 4, ["$tcsize1"] = 4, ["$depthtest"] = 1, ["$linearwrite"] = 1 })
-	end
+	if not dropMat and not lite then P.PrepareDrops() end
 	local eye = EyePos()
 	local fwd = EyeAngles():Forward()
 	if not lite then
 		local light = G.Light.Get("drops", G.Light.ViewProbePos and G.Light.ViewProbePos(eye, fwd, 100) or (eye + fwd * 100), 0.25)
 		G.GPU.SetC(dropMat, 0, 1 / ScrW(), 1 / ScrH(), G.BloodHue(), G.BloodAbsorb())
 		G.GPU.SetC(dropMat, 1, light.dir.x, light.dir.y, light.dir.z, 1)
-		G.GPU.SetC(dropMat, 2, light.col.x, light.col.y, light.col.z, 1)
+		G.GPU.SetC(dropMat, 2, light.col.x, light.col.y, light.col.z, 1 + G.GPU.HDRMix())
 		G.GPU.SetC(dropMat, 3, light.amb.x, light.amb.y, light.amb.z, 0.6)
 		-- (1.26.6) the player's own colours are for red blood: drops of other types get the plain hue and absorption
 		if G.U and G.U.CustomColours and G.U.CustomColours() then
@@ -949,7 +956,7 @@ function P.Draw()
 			end
 			G.GPU.SetC(dropMat2, 0, 1 / ScrW(), 1 / ScrH(), G.BloodHueFor(1), G.BloodAbsorbFor(1))
 			G.GPU.SetC(dropMat2, 1, light.dir.x, light.dir.y, light.dir.z, 1)
-			G.GPU.SetC(dropMat2, 2, light.col.x, light.col.y, light.col.z, 1)
+			G.GPU.SetC(dropMat2, 2, light.col.x, light.col.y, light.col.z, 1 + G.GPU.HDRMix())
 			G.GPU.SetC(dropMat2, 3, light.amb.x, light.amb.y, light.amb.z, 0.6)
 		end
 	end
@@ -1094,7 +1101,7 @@ function P.Draw()
 			runMat = dropMatRun
 			G.GPU.SetC(runMat, 0, 1 / ScrW(), 1 / ScrH(), G.BloodHueFor(rl.bt), G.BloodAbsorbFor(rl.bt))
 			G.GPU.SetC(runMat, 1, rl.dir.x, rl.dir.y, rl.dir.z, 1)
-			G.GPU.SetC(runMat, 2, rl.col.x, rl.col.y, rl.col.z, 1)
+			G.GPU.SetC(runMat, 2, rl.col.x, rl.col.y, rl.col.z, 1 + G.GPU.HDRMix())
 			G.GPU.SetC(runMat, 3, rl.amb.x, rl.amb.y, rl.amb.z, 0.6)
 		end
 	end
@@ -1148,6 +1155,7 @@ function P.Draw()
 end
 
 function P.Clear()
+    if G.Remix and G.Remix.ClearAir then G.Remix.ClearAir() end
 	for i = #list, 1, -1 do list[i] = nil end
 	P.far, P.landing = {}, {}
 	for i = #P.hang, 1, -1 do P.hang[i] = nil end

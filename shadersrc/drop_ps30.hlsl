@@ -53,8 +53,9 @@ float3 shadeBlood(float3 N, float3 V, float chordMM, float2 suv, float zc, float
 	float3 R = reflect(-V, N);
 	float3 env = ghmpb_reflBoost(ghmpb_toLinear(texCUBE(Env, R).rgb)) * C3.w;
 	col = col * (1.0 - F) + env * F;
-	col += ghmpb_specGGX(N, V, C1.xyz, C2.rgb, float3(GHMPB_F0_WET, GHMPB_F0_WET, GHMPB_F0_WET), 0.06) * C2.w;
-	return col;
+	float3 highlight = ghmpb_specGGX(N, V, C1.xyz, C2.rgb, float3(GHMPB_F0_WET, GHMPB_F0_WET, GHMPB_F0_WET), 0.21);
+	col += highlight / (1.0 + 4.2 * highlight);
+	return lerp(col, dot(col, float3(.2126,.7152,.0722)), C2.w - 1.0);
 }
 
 float4 main(PS_INPUT i) : COLOR

@@ -22,9 +22,9 @@ V.KINDS = {
 }
 
 local cvOn = CreateClientConVar("ghmpb_vat", "1", true, false, "GHM PhysBlood: 3D fluid-simulated blood meshes (VAT particles, bursts, streams, drips and droplets)", 0, 1)
-local cvSize = CreateClientConVar("ghmpb_vat_size", "1", true, false, "GHM PhysBlood: size of the VAT blood bursts", 0.25, 3)
+local cvSize = CreateClientConVar("ghmpb_vat_size", "1", true, false, "GHM PhysBlood: size of the VAT blood bursts", 0.25)
 V.cvSize = cvSize
-local cvMax = CreateClientConVar("ghmpb_vat_max", "28", true, false, "GHM PhysBlood: VAT blood bursts on screen at once", 1, 80)
+local cvMax = CreateClientConVar("ghmpb_vat_max", "28", true, false, "GHM PhysBlood: VAT blood bursts on screen at once", 1)
 -- (1.26.8) the quality setting, the frame rate and the size of the fight decide how many (cl_governor.lua V.Detail)
 local function Detail()
 	if G.Gov and G.Gov.Detail then return G.Gov.Detail() end
@@ -46,15 +46,15 @@ V.OLD_TYPE = { [0] = { 0.27, 0 }, { 1, -0.63 }, { 0.28, 0.16 }, { 1.05, -0.21 },
 V.DEF_BRIGHT = "1"
 V.DEF_TYPE = {}
 for bt = 0, 7 do V.DEF_TYPE[bt] = { "1", "0" } end
-local cvBright = CreateClientConVar("ghmpb_vat_bright", V.DEF_BRIGHT, true, false, "GHM PhysBlood: brightness of the VAT blood bursts (1 = the colour of the blood)", 0.1, 4)
+local cvBright = CreateClientConVar("ghmpb_vat_bright", V.DEF_BRIGHT, true, false, "GHM PhysBlood: brightness of the VAT blood bursts (1 = the colour of the blood)", 0.1)
 V.cvBright = cvBright
 V.TYPES = { [0] = "red", "yellow", "green", "zombie", "synth", "robot", "blue", "purple" }
 V.cvType = {}
 for bt = 0, 7 do
 	local n = V.TYPES[bt]
 	V.cvType[bt] = {
-		bright = CreateClientConVar("ghmpb_vat_" .. n .. "_bright", V.DEF_TYPE[bt][1], true, false, "GHM PhysBlood: brightness of " .. n .. " VAT blood bursts", 0.1, 4),
-		hue = CreateClientConVar("ghmpb_vat_" .. n .. "_hue", V.DEF_TYPE[bt][2], true, false, "GHM PhysBlood: hue of " .. n .. " VAT blood bursts (-1..1 = -40..+40 degrees)", -1, 1),
+		bright = CreateClientConVar("ghmpb_vat_" .. n .. "_bright", V.DEF_TYPE[bt][1], true, false, "GHM PhysBlood: brightness of " .. n .. " VAT blood bursts", 0.1),
+		hue = CreateClientConVar("ghmpb_vat_" .. n .. "_hue", V.DEF_TYPE[bt][2], true, false, "GHM PhysBlood: hue of " .. n .. " VAT blood bursts (-1..1 = -40..+40 degrees)", -1),
 	}
 end
 -- (1.26.6) players still on the old defaults get the new ones: the burst colours, and 28 bursts on screen instead of the
@@ -228,6 +228,7 @@ local function ChordClass(chord)
 end
 V.ChordClass = ChordClass
 local function Mat(bt, chord)
+    if G.Lite and G.Lite.remix then return G.Remix.Get("fluid"..G.Remix.Type(bt)) end
 	bt = (bt and bt >= 0 and bt <= 7) and bt or 0
 	local cls = ChordClass(chord)
 	local key = bt * 10 + cls

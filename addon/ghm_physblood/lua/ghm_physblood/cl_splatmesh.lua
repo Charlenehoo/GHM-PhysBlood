@@ -17,7 +17,7 @@ local U = G.U
 local abs, max, min = math.abs, math.max, math.min
 
 local cvOn = CreateClientConVar("ghmpb_splat_mesh", "1", true, false, "GHM PhysBlood: draw the Crisis Response splats on the world itself, so they do not vanish (the engine's decal limit); 0 = engine decals", 0, 1)
-local cvKeep = CreateClientConVar("ghmpb_splats_kept", "3000", true, false, "GHM PhysBlood: how many Crisis Response splats stay on the world when PhysBlood draws them (the oldest go first)", 100, 30000)
+local cvKeep = CreateClientConVar("ghmpb_splats_kept", "3000", true, false, "GHM PhysBlood: how many Crisis Response splats stay on the world when PhysBlood draws them (the oldest go first)", 100)
 SM.cvOn, SM.cvKeep = cvOn, cvKeep
 SM.stats = SM.stats or { laid = 0, missed = 0, cells = 0, baked = 0, removed = 0 }
 SM.open = SM.open or {}
@@ -58,6 +58,7 @@ function SM.RebuildMats()
 end
 
 local function ModMat(tex)
+    if G.Lite and G.Lite.remix then return G.Remix.Get("wall_"..string.gsub(tex,"[^%w]","_"),tex) end
 	local m = modMats[tex]
 	if m == nil then
 		m = CreateMaterial and CreateMaterial("ghmpb_splat_" .. string.gsub(tex, "[^%w]", "_"), "Modulate", {
@@ -105,6 +106,9 @@ local function WallShaderMat(tex, bumpTex)
 	return m
 end
 
+function SM.PrepareWall()
+	return WallShaderMat("vgui/white")
+end
 local GRID = 6
 local BAKE_N, BAKE_T = 12, 2.0
 local tr = { mask = MASK_SOLID_BRUSHONLY }
@@ -185,7 +189,7 @@ local function Store(m, o)
 	if o.n == 0 then return end
 	if not o.mesh or o.dirty then Rebuild(o) end
 	SM.batches[#SM.batches + 1] = {
-		mat = m, shader = o.shader, mesh = o.mesh, n = o.n,
+		mat = m, shader = o.shader, mesh = o.mesh, n = o.n, wallStamp=o.wallStamp,
 		center = o.center, radius = o.radius, t = o.t0,
 		nrm = o.nrm, albedo = o.albedo, rough = o.rough, splatRes = o.splatRes,
 	}
@@ -205,6 +209,7 @@ local function Cap()
 			Store(om, oo)
 		end
 		local b = table.remove(SM.batches, 1)
+        if b.wallStamp then G.Remix.ForgetWalls(b.wallStamp,1) end
 		if b.mesh then b.mesh:Destroy() end
 		SM.total = SM.total - b.n
 		SM.stats.removed = SM.stats.removed + b.n
@@ -287,7 +292,7 @@ function SM.Lay(pos, n, tex, w, h, dir)
 				break
 			end
 		end
-		flatZ[i] = (t.HitPos - pos):Dot(n) + 0.06
+		flatZ[i] = (t.HitPos - pos):Dot(n) + ((G.Lite and G.Lite.remix and n.z>=-.35 and n.z<.63) and .019 or .06)
 	end
 
 	local cells = nil
@@ -402,6 +407,10 @@ function SM.Lay(pos, n, tex, w, h, dir)
 	end
 
 	local o = OpenFor(m, useShader, n, alb, rough)
+    if G.Lite and G.Lite.remix and flatOk and n.z>=-.35 and n.z<.63 then
+        local stamp=G.Remix.WallSplat(pos,n,Ua,hu,hv,tex,mirror,surfObj)
+        if stamp and stamp>0 then o.wallStamp=stamp end
+    end
 	for i = 1, #new do o.verts[#o.verts + 1] = new[i] end
 	o.n = o.n + 1
 	local pr = max(hu, hv)
@@ -460,8 +469,8 @@ local function ApplyWallUniforms(m, b, sw, sh, now, normalDepth, dryT, coagT, fb
 	local GPU = G.GPU
 	local probePos = b.center + (b.nrm or Vector(0, 0, 1)) * 4
 	local light = G.Light.Get(b, probePos, 0.5)
-	GPU.SetC(m, 0, 1 / sw, 1 / sh, 1 / (b.splatRes or 512), now)
-	GPU.SetC(m, 1, dryT, coagT, normalDepth, GPU.atlasOn and 1 or 0)
+	GPU.SetC(m, 0, 1 / sw, 1 / sh, GPU.FilmTexel(b.splatRes or 512), now)
+	GPU.SetC(m, 1, dryT, coagT, normalDepth, 0)
 	G.Light.Apply(m, light, b.rough or 0.45, 0, 0.999, 0, 1, false)
 	local alb = b.albedo or Vector(0.24, 0.24, 0.24)
 	G.Light.ApplySH4(m, light, alb.x, alb.y, alb.z, 1)
@@ -529,6 +538,7 @@ function SM.Draw()
 end
 
 function SM.Clear()
+    if G.Remix and G.Remix.ForgetWalls then G.Remix.ForgetWalls(1000000000,1) end
 	for _, b in ipairs(SM.batches) do if b.mesh then b.mesh:Destroy() end end
 	for _, o in pairs(SM.open) do if o.mesh then o.mesh:Destroy() end end
 	SM.batches, SM.open, SM.total = {}, {}, 0

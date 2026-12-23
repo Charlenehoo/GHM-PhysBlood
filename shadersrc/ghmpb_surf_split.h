@@ -32,6 +32,7 @@ sampler AccT     : register(s6);   // Pass 1: accumulator (per-pixel oxy); Pass 
 sampler MatT     : register(s7);
 
 #include "ghmpb_shade.h"
+#include "ghmpb_pigment.h"
 #if GHMPB_CAZ
 #include "ghmpb_caz.h"
 #endif
@@ -122,7 +123,7 @@ float4 main(PS_INPUT i) : COLOR
 	}
 #endif
 
-	float tx = SC0.z;
+	float tx = abs(SC0.z);
 	float2 uv0 = i.t0.xy;
 	float3 P = i.wpos.xyz;
 	float3 Ng = normalize(i.t3.xyz);
@@ -139,8 +140,8 @@ float4 main(PS_INPUT i) : COLOR
 	guv = frac(guv / 16.0) * 16.0;
 	if (smoothMode > 1.5)
 	{
-		float2 qn = guv / tx * 0.45;
-		uv += (float2(ghmpb_vnoise(qn), ghmpb_vnoise(qn + 37.1)) - 0.5) * tx * 1.6;
+		float2 qn = guv / tx * 0.24;
+		uv += (float2(ghmpb_vnoise(qn), ghmpb_vnoise(qn + 37.1)) - 0.5) * tx * 0.40;
 	}
 	bool cubic = smoothMode > 0.5;
 	float altF;
@@ -154,14 +155,14 @@ float4 main(PS_INPUT i) : COLOR
 	float dentH = clamp(dentS.r, -1.0, 1.0);
 	float soakWick = saturate(dentS.a);
 	float meniscusMask = saturate(nrmS.b);
-	float nrmRough = clamp(nrmS.a, 0.035, 0.94);
+	float nrmRough = clamp(nrmS.a, 0.088, 0.94);
 
 	// Surface porosity & dryRough from MatT row 4
 	float4 m4 = ghmpb_mat(4.0, 0.0);
 	float porosity = saturate(m4.x);
 
 	float4 m2 = ghmpb_mat(2.0, 0.0);
-	[branch] if (m2.z > 0.0)
+	[branch] if (m2.z > 0.0 && h < .25)
 	{
 		float2 gp = guv / tx * m2.w;
 		float gn;
@@ -169,7 +170,7 @@ float4 main(PS_INPUT i) : COLOR
 		if (grainKind > 1.5) gn = ghmpb_vnoise(float2(gp.x * 2.2, gp.y * 0.35)) * 0.7 + ghmpb_vnoise(gp * 1.7 + 3.3) * 0.3;
 		else if (grainKind > 0.5) { float2 gg; gn = 1.0 - smoothstep(0.0, 0.35, ghmpb_crack(gp, gg)); }
 		else gn = 0.6 * ghmpb_vnoise(gp) + 0.4 * ghmpb_vnoise(gp * 2.3 + 7.1);
-		float gm = lerp(lerp(1.0 - m2.z, 1.0 + m2.z, gn), 1.0, smoothstep(0.3, 1.2, h));
+		float gm = lerp(lerp(1.0 - m2.z, 1.0 + m2.z, gn), 1.0, smoothstep(0.04, 0.25, h));
 		h *= gm;
 		s *= gm;
 	}
@@ -186,14 +187,22 @@ float4 main(PS_INPUT i) : COLOR
 	float cov;
 	if (cubic)
 	{
-		float aw = max(fwidth(amount) * 1.1, 2e-4);
-		cov = smoothstep(0.004 - aw, 0.004 + aw, amount);
+		// Filter the contact line without exposing a 2x2 derivative block on dry texels.
+		float aw = clamp(fwidth(amount) * .78, .004, .009 + amount * .73);
+		#if GHMPB_ARMA
+        cov = smoothstep(.004 - .66*aw, .009 + 1.32*aw, amount);
+#else
+        cov = smoothstep(0.004 - aw, 0.004 + aw, amount);
+#endif
 	}
 	else
 	{
 		cov = smoothstep(0.0015, 0.03, amount);
 	}
-	cov *= fm.w;
+	// Break up only the thin-film margin in stable ground coordinates.
+    float fringe = 1.0-smoothstep(.004,.035,amount);
+    float grain = ghmpb_vnoise(guv/tx*.24+5.4);
+    cov *= fm.w*lerp(1.0,smoothstep(-1.35,.72,grain),fringe);
 	float fade = ghmpb_layerFade();
 	float alive = cov * fade;
 
@@ -201,13 +210,13 @@ float4 main(PS_INPUT i) : COLOR
 	float halo = 0.0;
 	[branch] if (m2.x > 0.0)
 	{
-		float r = tx * m2.y;
+		float r = tx * m2.y * (.58+.40*grain);
 		float4 a = fetchFilm(uv + float2(r, r * 0.4), tx, false);
 		float4 b = fetchFilm(uv - float2(r, r * 0.4), tx, false);
 		float4 c = fetchFilm(uv + float2(-r * 0.4, r), tx, false);
 		float4 d = fetchFilm(uv + float2(r * 0.4, -r), tx, false);
 		float nearB = (a.x + a.y + b.x + b.y + c.x + c.y + d.x + d.y) * 0.25;
-		halo = saturate(nearB * 5.0) * m2.x * fm.w * (1.0 - cov);
+		halo = smoothstep(.012,.62,nearB) * saturate(m2.x * .78) * fm.w * (1.0 - cov);
 	}
 	float soakVis = (porosity > 0.1) ? (soakWick * saturate(porosity * 1.35) * fm.w * (1.0 - cov) * fade) : 0.0;
 	clip(max(max(alive, halo * fade), soakVis) - 0.002);
@@ -218,8 +227,10 @@ float4 main(PS_INPUT i) : COLOR
 
 	// Reconstruct world-space dynamic fluid normal directly from precomputed s.nrm.rg!
 	float2 nXY = clamp(nrmS.rg, -0.92, 0.92);
+    nXY *= .79 + .21*smoothstep(.00004,.0064,dot(nXY,nXY));
 	float nZ = sqrt(saturate(1.0 - dot(nXY, nXY)));
-	float3 Nfluid = normalize(Ng * nZ + Tu * nXY.x + Bv * nXY.y);
+	float3 fluidTilt = Tu * nXY.x + Bv * nXY.y;
+    float3 Nfluid = normalize(Ng * nZ + fluidTilt);
 	float3 dNx = ddx(Nfluid), dNy = ddy(Nfluid);
 	float nvarFluid = 0.25 * (dot(dNx, dNx) + dot(dNy, dNy));
 
@@ -239,7 +250,7 @@ float4 main(PS_INPUT i) : COLOR
 	f.h = hDisp; f.s = s; f.clot = fm.z; f.slope = Tu * (-nXY.x) + Bv * (-nXY.y);
 	f.alt = altF;
 #if GHMPB_CAZ && GHMPB_SURF_PASS == 1
-	f.oxy = caz_oxy(oxyF, cazD, cazW);
+	f.oxy = caz_oxy(oxyF, cazD, .12*cazW);
 #else
 	f.oxy = oxyF;
 #endif
@@ -289,26 +300,26 @@ float4 main(PS_INPUT i) : COLOR
 			N = normalize(N + (Tt2 * gc.x + Bt2 * gc.y) * 0.24 * crack);
 		}
 
-		float nv = 0.6 * ghmpb_vnoise(f.crackPos * 0.9 + 11.0) + 0.4 * ghmpb_vnoise(f.crackPos * 3.1 + 5.0);
-		float hOpt = hL * lerp(0.86, 1.14, nv);
+		float hOpt = hL;
 #if GHMPB_POOL_V2
 		hOpt *= ghmpb_pathF(saturate(dot(N, normalize(gEye - P))));
 #endif
-		float gel = smoothstep(0.35, 0.92, cf);
-		[branch] if (gel > 0.0 && hL > 0.03)
-		{
-			float2 lp = f.crackPos * 0.45 + 3.3;
-			float fibCell = 0.65 * ghmpb_vnoise(lp) + 0.35 * ghmpb_vnoise(f.crackPos * 1.85 + 9.1);
-			float lw = gel * smoothstep(0.08, 0.55, hL);
-			hOpt *= lerp(1.0, 0.65 + 0.70 * fibCell, lw);
-		}
-
 		float wv = max(ghmpb_poolLookAt(max(SC1.y, -hL)), 0.1);
 		float wet = smoothstep(0.003, 0.03, hL * wv);
 		float w3s = max(SC3.w, -wet);
 
 		float3 fbS = ghmpb_toLinear(tex2Dlod(ProbeT, float4(suv, 0, 0)).rgb);
-		float3 E = ghmpb_irradiance(fbS, albedo);
+		// Do not treat ground pigment as a change in illumination.
+        float3 incident = ghmpb_shIrradiance(Ng,SC15,SC16,SC17);
+        float3 poolLight = incident / (.58 + .68*ghmpb_luma(incident));
+        float bodyDepth = smoothstep(.016,.095,hDisp);
+        // The blurred floor sees transient light changes that baked
+        // irradiance misses. Bound the estimate to avoid leaks from
+        // adjacent surfaces and keep the pool opaque even under a lamp.
+        float3 localLight = ghmpb_irradiance(fbS,albedo);
+        float3 extra = min(max(localLight-poolLight,0.),1.3);
+        poolLight += extra*.23;
+        float3 E = lerp(localLight,poolLight,bodyDepth);
 
 		// 1. Snell's law liquid-lens meniscus refraction driven by dynamic fluid normal s.nrm.rg
 		float3 V = normalize(gEye - P);
@@ -316,7 +327,7 @@ float4 main(PS_INPUT i) : COLOR
 		float3 camU = cross(camR, V);
 		float3 nTilt = N - Nb;
 		float2 lensGrad = float2(dot(nTilt, camR), -dot(nTilt, camU));
-		float transWindow = wet * (1.0 - smoothstep(0.05, 0.24, hOpt)) * saturate(hL * 18.0);
+		float transWindow = wet * (1.0 - smoothstep(.012,.095,hOpt)) * saturate(hL * 18.0);
 		float2 refrOff = clamp(lensGrad * (0.011 * transWindow), -SC0.xy * 9.0, SC0.xy * 9.0);
 		float2 suvRefr = clamp(suv + refrOff, SC0.xy * 0.5, 1.0 - SC0.xy * 0.5);
 		float3 fbRefr = transWindow > 0.005 ? ghmpb_toLinear(tex2Dlod(FB, float4(suvRefr, 0, 0)).rgb) : fb;
@@ -360,11 +371,11 @@ float4 main(PS_INPUT i) : COLOR
 		float3 R = reflect(-V, N);
 		float ho = saturate(1.0 + 1.1 * dot(R, Ng));
 		float frW = wet * (1.0 - cf);
-		float rSEnv = min(ghmpb_reflScale() * (1.0 + 0.30 * ghmpb_freshShine() * frW), 1.0);
+		float rSEnv = min(ghmpb_reflScale()*(1+.47*ghmpb_freshShine()*frW),1.0+.78*frW);
 
 		GHMPB_Spec sp;
 		sp.col = float3(0, 0, 0);
-		sp.Fr = min(ghmpb_envBRDFApprox(F0s.xxx, nrmRough, NoV) * specW * ho * ho * rSEnv, 0.35);
+		sp.Fr = min(ghmpb_wetReflectance(F0s,nrmRough,NoV,frW) * specW * ho * ho * rSEnv, 0.35);
 		sp.env = float3(0, 0, 0);
 		sp.N = N;
 		sp.V = V;
@@ -373,7 +384,7 @@ float4 main(PS_INPUT i) : COLOR
 		sp.crack = crack;
 		sp.foam = foam;
 
-		float hideK = smoothstep(0.02, 0.3, hDisp);
+		float hideK = bodyDepth;
 		col = ghmpb_filmDiffuse(lerp(fbRefr, E * albedo, hideK), E, f, q, sp, SC18.w, 1.0);
 #if GHMPB_ARMA
 		float w2a = max(SC2.w, -col.g);
@@ -383,22 +394,25 @@ float4 main(PS_INPUT i) : COLOR
 		{
 			float nvT = sqrt(1.0 - (1.0 - NoV * NoV) / 1.82);
 			float hw = hL * ((1.0 / max(nvT, 0.2) + 1.137) / 2.137);
-			float lEA = ghmpb_luma(ghmpb_toLinear(tex2Dlod(ProbeT, float4(suv, 0, 0)).rgb)) / 0.36;
-			float3 EA = E * (lEA / (1.0 + 0.35 * lEA) / max(ghmpb_luma(E), 1e-4));
-			float oxyA = saturate(saturate(f.oxy) * (1.0 - 0.85 * cf) + (nv - 0.5) * 0.2 * fresh);
-			float3 kap = lerp(float3(3.6, 48.0, 74.0), float3(2.2, 42.0, 68.0), oxyA);
-			float deepDecay = 0.22 + 0.78 * exp(-0.48 * min(hw, 5.0));
-			float3 Rinf = lerp(float3(0.080, 0.0024, 0.0026), float3(0.180, 0.0046, 0.0048), oxyA) * deepDecay * (1.0 - exp(-kap * hw));
-			float3 Tr = exp(-kap * (hL * (1.0 + 1.0 / max(nvT, 0.2))));
-			float opq = smoothstep(0.03, 0.20, hw);
-			float3 colA = (1.0 - sp.Fr) * (EA * (Rinf + Tr * (0.28 * opq)) * lerp(1.0, min(sp.dmul, 1.0), 0.72) + Tr * ((1.0 - opq) * fbRefr));
-			col = lerp(col, colA, wet);
+			// On fibrous ground and loose aggregate a shallow film wraps
+            // individual high points. Preserve the observed local light contrast
+            // without making the red pigment transparent.
+            float matK=floor(w2a/32.+.001);
+            float pile=(abs(matK-6.)<.5 || (matK>=13. && matK<=16.)) ? 1. : 0.;
+            float fibres=pile*(1.-smoothstep(.45,3.,hw))*(1.-.6*cf);
+            float3 EA = E*lerp(1.,clamp(.54+.83*ghmpb_luma(fb),.54,1.23),fibres);
+            float reliefLight = dot(Nfluid-Ng,normalize(SC2.xyz+1e-4));
+            EA *= clamp(1.0+.23*reliefLight-.08*dot(nXY,nXY),.83,1.17);
+            float3 pigment = ghmpb_poolPigment(hw,s,f.oxy,q.cf);
+            float3 layer = (1.0 - sp.Fr) * (EA * pigment * lerp(1.0,min(sp.dmul,1.0),.20));
+            col = ghmpb_layeredPool(col,fbRefr,layer,0,hw,s,q.cf);
 		}
 #endif
 
 		float chr = ghmpb_char() * (1.0 - wet * 0.8);
 		if (chr > 0.01) col *= lerp(1.0, 0.18, saturate(chr));
 
+		col = lerp(col, dot(col, float3(.2126,.7152,.0722)), (SC0.z < 0.0 ? lerp(.035, .11, step(.5, ghmpb_pairCodeAt(SC1.y))) : 0.0));
 		col = lerp(fb, col, saturate(alive));
 	}
 
@@ -406,7 +420,7 @@ float4 main(PS_INPUT i) : COLOR
 	if (soakVis > 0.002)
 	{
 		float pairS = ghmpb_pairCodeAt(max(SC1.y, -soakVis));
-		float poreTex = 0.76 + 0.36 * ghmpb_vnoise(guv / tx * 0.65 + 4.2);
+		float poreTex = 0.74 + 0.31 * ghmpb_vnoise(guv / tx * 0.65 + 4.2);
 		float sAmt = saturate(soakVis * poreTex);
 		float3 soakTint = lerp(float3(0.55, 0.12, 0.07), float3(0.46, 0.17, 0.08), dryP);
 		if (pairS >= 0.5)
@@ -423,7 +437,7 @@ float4 main(PS_INPUT i) : COLOR
 	if (haloW > 0.001)
 	{
 		float haloType = ghmpb_mat(1.0, 0.4).w;
-		float3 tint = haloType > 1.5 ? float3(0.96, 0.84, 0.68) : (haloType > 0.5 ? float3(1.0, 0.5, 0.55) : float3(0.72, 0.70, 0.68));
+		float3 tint = haloType > 1.5 ? float3(0.96, 0.84, 0.68) : (haloType > 0.5 ? float3(.75, .48, .47) : float3(0.72, 0.70, 0.68));
 		col = lerp(col, fb * tint, haloW * (1.0 - saturate(soakVis)));
 	}
 	return float4(ghmpb_toSRGB(col), 1.0);
@@ -473,24 +487,16 @@ float4 main(PS_INPUT i) : COLOR
 		microFoam += boilMask * bubBoil * 0.45;
 	}
 
-	// Coagulating fibrin micro-webbing & gel skin wrinkles
-	float fibrinBand = smoothstep(0.25, 0.65, cf) * (1.0 - smoothstep(0.82, 0.98, cf)) * wet;
-	float gel = smoothstep(0.55, 0.95, cf);
-	[branch] if ((gel > 0.0 || fibrinBand > 0.0) && hL > 0.035)
-	{
-		float2 wg = ghmpb_vnoise_grad(f.crackPos * 1.3) + 0.5 * ghmpb_vnoise_grad(f.crackPos * 2.9 + 7.0);
-		float2 fg = ghmpb_vnoise_grad(float2(f.crackPos.x * 5.2, f.crackPos.y * 1.4) + 19.3);
-		float lw = gel * smoothstep(0.12, 0.6, hL);
-		float2 lg = ghmpb_vnoise_grad(f.crackPos * 0.45 + 3.3);
-		float wa = 0.028 * gel * saturate(hL / 0.3);
-		float fa = 0.018 * fibrinBand * saturate((220.0 - distEye) / 130.0);
-		N = normalize(N - Tt2 * (wg.x * wa + lg.x * 0.045 * lw + fg.x * fa) - Bt2 * (wg.y * wa + lg.y * 0.045 * lw + fg.y * fa));
-	}
-
-	// Per-pixel lighting & physically calibrated roughness directly from s.nrm.a
-	float3 fbS = ghmpb_toLinear(tex2Dlod(AccT, float4(suv, max(0.0, -N.x * 0.0), 0)).rgb);
-	float3 E = ghmpb_irradiance(fbS, albedo);
-	float envOcc = saturate(ghmpb_luma(fbS) * 6.0 + 0.05);
+	float gel = smoothstep(0.55,0.95,cf);
+    float fibrinBand = smoothstep(0.25,0.65,cf) * (1.-smoothstep(.82,.98,cf)) * wet;
+    float shoulder = wet*(1.0-gel)*saturate(.6*meniscusMask + .45*(1.0-smoothstep(.15,1.4,hL)));
+    float3 fbS = ghmpb_toLinear(tex2Dlod(AccT, float4(suv, max(0.0, -N.x * 0.0), 0)).rgb);
+	// Do not treat ground pigment as a change in illumination.
+        float3 incident = ghmpb_shIrradiance(Ng,SC15,SC16,SC17);
+        float3 poolLight = incident / (.58 + .68*ghmpb_luma(incident));
+        float bodyDepth = smoothstep(.016,.095,hDisp);
+        float3 E = lerp(ghmpb_irradiance(fbS, albedo),poolLight,bodyDepth);
+	float envOcc = saturate(ghmpb_luma(E) * 3.0 + 0.05);
 
 	float3 V = normalize(gEye - P);
 	float NoV = saturate(dot(N, V));
@@ -502,23 +508,25 @@ float4 main(PS_INPUT i) : COLOR
 	float4 m0 = ghmpb_mat(0.0, 0.0);
 	float soakF = m0.x * ghmpb_matFresh(m0.w);
 	float dryC = (1.0 - exp(-sL * 6.0)) * (1.0 - 0.75 * crack);
-	float wetSpec = wet * (1.0 - 0.55 * fabric * saturate(1.0 - hL / 0.5));
+	float wetSpec = wet * (1.0 - 0.93 * fabric * saturate(1.0 - hL / 1.15));
 	// Porous surfaces suppress dried specular (matte!), non-porous keep satin-glossy crust sheen!
 	float drySpec = (1.0 - wet) * dryC * (1.0 - 0.88 * max(soakF, porosity));
 	float specW = wetSpec + drySpec;
-	float F0s = lerp(GHMPB_F0_DRY, min(GHMPB_F0_WETC, 0.036), wet);
+	float F0s = lerp(GHMPB_F0_DRY, min(GHMPB_F0_WETC, 0.050), wet);
 
 	// Base roughness comes straight from fluidnrm_ps30 (s.nrm.a), modulated by frost/char/foam + tight specular AA
 	// (capped at 0.010 so leaking-pool normal curvature never inflates wet liquid roughness to 0.63 chalky white lobes!)
-	float rough = nrmRough;
+	// Fresh liquid relaxes over the relief. Keep broad ripples along the wet shoulder.
+    float filled = wet*(1.0-gel)*smoothstep(.025,.56,hL);
+    float rough = lerp(nrmRough, .104, .42*filled) + .19*gel*wet;
 	float w3r = max(SC3.w, -NoV);
 	rough = lerp(rough, 0.035, ghmpb_frostAt(w3r) * wet * 0.85);
 	rough = lerp(rough, 0.78, ghmpb_char() * (1.0 - wet));
 	rough = lerp(rough, 0.38, saturate(microFoam * 1.2));
 	rough = saturate(rough);
 	float3 dnn = abs(ddx(N)) + abs(ddy(N));
-	float a2 = rough * rough * rough * rough + min(1.0 * q.nvar + 0.06 * dot(dnn, dnn), 0.010);
-	rough = max(sqrt(sqrt(a2)), 0.036);
+	float a2 = rough * rough * rough * rough + min(.48 * q.nvar + .18 * dot(dnn, dnn), lerp(.026,.0048,filled));
+	rough = max(sqrt(sqrt(a2)), 0.095);
 	float roughSubSheen = saturate(rough * 1.85 + 0.09);
 
 	float3 Lf;
@@ -544,16 +552,21 @@ float4 main(PS_INPUT i) : COLOR
 		float ltype = floor(lb.w * 255.0 + 0.5);
 		[branch] if (ltype > 0.5)
 		{
-			float4 la = ghmpb_pt(384.0, ly0), lc = ghmpb_pt(386.0, ly0), ld = ghmpb_pt(387.0, ly0);
+			float4 la = ghmpb_pt(384.0, ly0);
 			float3 Ldv = ghmpb_ptPos(la, lb.xy) - P;
 			float ldist = length(Ldv);
 			float3 Ll = Ldv / max(ldist, 1e-3);
 			float lwin = saturate(1.0 - ldist / max(floor(lb.z * 255.0 + 0.5) * 64.0, 1.0));
-			float cosO = ld.w;
+			float4 ld = ghmpb_pt(max(387.0,-ldist),ly0);
+            float cosO = ld.w;
 			float lspot = ltype > 1.5 ? smoothstep(cosO, cosO + (1.0 - cosO) * 0.3 + 1e-3, dot(-Ll, normalize(ld.xyz * 2.0 - 1.0))) : 1.0;
-			float3 lrad = lc.rgb * (exp2(lc.w * 24.0 - 4.0) / max(ldist * ldist, 16.0) * lwin * lwin * lspot * (ltype > 2.5 ? 1.0 : k));
+			float4 lc = ghmpb_pt(max(386.0,-lspot),ly0);
+            float3 lrad = lc.rgb * (exp2(lc.w * 24.0 - 4.0) / max(ldist * ldist, 16.0) * lwin * lwin * lspot * (ltype > 2.5 ? 1.0 : k));
 			float rl = ltype > 2.5 ? saturate(rough + 0.07) : rough;
-			spec += min(ghmpb_specGGX(N, V, Ll, lrad, F0s.xxx, rl), 4.2);
+			// Approximate the angular radius of a nearby emitter on a fresh film.
+			// Suppress the singular highlight from tiny sharp normals.
+			rl = max(rl, .16 + .14*saturate(21.0/max(ldist,1.0)));
+			spec += min(ghmpb_specGGX(N, V, Ll, lrad, F0s.xxx, rl), 1.65);
 		}
 	}
 
@@ -562,29 +575,15 @@ float4 main(PS_INPUT i) : COLOR
 	float rimG = wet * meniscusMask * saturate(nxyLen * 6.0) * (1.0 - cf);
 	[branch] if (rimG > 0.01)
 	{
-		float3 rimDir = (Tu * nXY.x + Bv * nXY.y) / max(nxyLen, 1e-4);
+		float3 rimDir = fluidTilt / max(nxyLen, 1e-4);
 		float3 Nr = normalize(Nb * 0.62 + rimDir * 0.78);
 		float3 Lr;
 		float3 fr = ghmpb_flashlight(P, Nr, V, 0.11, Lr);
-		float3 rimS = min(ghmpb_specGGX(Nr, V, Lr, fr, F0s.xxx, 0.11), 1.4);
-		rimS += min(ghmpb_specGGX(Nr, V, normalize(SC11.xyz), SC12.rgb * (SC11.w * k), F0s.xxx, 0.11), 1.4);
-		[loop] for (int lr = 0; lr < 4; lr++)
-		{
-			float4 rb = ghmpb_pt(385.0, 1.0 + lr);
-			float rtype = floor(rb.w * 255.0 + 0.5);
-			[branch] if (rtype > 0.5)
-			{
-				float4 ra = ghmpb_pt(384.0, 1.0 + lr), rc = ghmpb_pt(386.0, 1.0 + lr), rd4 = ghmpb_pt(387.0, 1.0 + lr);
-				float3 Rdv = ghmpb_ptPos(ra, rb.xy) - P;
-				float rdist = length(Rdv);
-				float3 Rl = Rdv / max(rdist, 1e-3);
-				float rwin = saturate(1.0 - rdist / max(floor(rb.z * 255.0 + 0.5) * 64.0, 1.0));
-				float rspot = rtype > 1.5 ? smoothstep(rd4.w, rd4.w + (1.0 - rd4.w) * 0.3 + 1e-3, dot(-Rl, normalize(rd4.xyz * 2.0 - 1.0))) : 1.0;
-				float3 rrad = rc.rgb * (exp2(rc.w * 24.0 - 4.0) / max(rdist * rdist, 16.0) * rwin * rwin * rspot * (rtype > 2.5 ? 1.0 : k));
-				rimS += min(ghmpb_specGGX(Nr, V, Rl, rrad, F0s.xxx, 0.11), 1.4);
-			}
-		}
-		spec += rimS * rimG * 0.85;
+		float3 rimS = min(ghmpb_specGGX(Nr, V, Lr, fr, F0s.xxx, 0.205), 1.4);
+		rimS += min(ghmpb_specGGX(Nr, V, normalize(SC11.xyz), SC12.rgb * (SC11.w * k), F0s.xxx, 0.205), 1.4);
+		// Local lights already use the full fluid normal in the main loop.
+		// A second rim-only light accumulation made narrow joints sparkle.
+		spec += rimS * rimG * 0.32;
 	}
 
 	// Frost / ice facet glints
@@ -594,46 +593,86 @@ float4 main(PS_INPUT i) : COLOR
 	{
 		float2 gc = floor(f.crackPos * 2.5);
 		float gh = ghmpb_hash12(gc);
-		float cell = step(0.93, gh) * max(spark * saturate(1.0 - hL / 0.15), ghmpb_frostAt(w3f) * 0.8);
+		float cell = smoothstep(0.86, 1.0, gh) * max(spark * saturate(1.0 - hL / 0.15), ghmpb_frostAt(w3f) * 0.8);
 		float3 Nj = normalize(N + (float3(ghmpb_hash12(gc + 3.7), ghmpb_hash12(gc + 8.1), 0.5) - 0.5) * 0.9);
 		bool sun = ghmpb_luma(SC12.rgb * SC11.w) > ghmpb_luma(SC3.rgb) * 0.5;
 		float3 Ls = normalize(sun ? SC11.xyz : SC2.xyz);
-		float gs = pow(saturate(dot(Nj, normalize(Ls + V))), sun ? 2400.0 : 900.0) * saturate(dot(Nj, Ls)) * 40.0;
+		float gs = pow(saturate(dot(Nj, normalize(Ls + V))), sun ? 220.0 : 115.0) * saturate(dot(Nj, Ls)) * 1.8;
 		spec += min((sun ? SC12.rgb * SC11.w : SC3.rgb * 0.5) * (gs * k * cell), 2.0);
 	}
 
 	// White-leak-blob-free highlight & environment reflection scaling (ZERO mvS, physical shoulder compression!)
 	float frW = wet * (1.0 - cf);
-	float rSHi = min(ghmpb_reflScale() * (1.0 + 0.55 * ghmpb_freshShine() * frW), 1.15);
+	float rSHi = min(ghmpb_reflScale() * (1.0 + .59 * ghmpb_freshShine() * frW), 1.15+1.05*frW);
 #if GHMPB_SHARP
 	float rSh = min(ghmpb_sharpScale(frW), 1.20);
 	rSHi = max(rSHi, rSh);
 #endif
 	spec = min(spec * specW * rSHi, 1.35);
 
-	float rSEnv = min(ghmpb_reflScale() * (1.0 + 0.25 * ghmpb_freshShine() * frW), 0.72);
+	float rSEnv = min(ghmpb_reflScale()*(1+.47*ghmpb_freshShine()*frW),1.0+.78*frW);
 #if GHMPB_SHARP
 	float kS = min(max(rSh / max(rSEnv, 1e-4), 1.0), 1.25);
 #endif
 	float3 R = reflect(-V, N);
-	float3 envC = ghmpb_probeEnv(P, R, rough);
+	// Keep the full-resolution probe on smooth liquid. Large footprints,
+	// drying and agitated edges blend back toward the filtered probe.
+	float3 envC = ghmpb_probeEnv(P, R, max(.055,rough*(1.0-.33*frW)));
 	envC *= ghmpb_pt(385.0, 0.0).w > 0.5 ? 1.0 : envOcc;
-	envC = max(envC, ghmpb_shIrradiance(R, SC15, SC16, SC17) * k * GHMPB_INV_PI);
+	// Preserve dark shapes in a valid captured reflection. Diffuse sky fill
+    // is a fallback for an unbuilt probe, not a floor on reflected radiance.
+    float3 skyLight=max(0,ghmpb_shIrradiance(R,SC15,SC16,SC17))*k*GHMPB_INV_PI;
+    float liveProbe = step(.5,ghmpb_pt(385.0,0.0).w);
+    envC = max(envC, skyLight * lerp(.68,.085+.42*frW,liveProbe));
 	// Clamp probe sky glare so looking down at a fresh pool outdoors stays rich crimson
 	float envLum = ghmpb_luma(envC);
-	envC *= min(1.0, 0.70 / max(envLum, 1e-4));
+	envC *= min(1.0, 1.36 / max(envLum, 1e-4));
 
 	float ho = saturate(1.0 + 1.1 * dot(R, Ng));
-	float3 Fr = min(ghmpb_envBRDFApprox(F0s.xxx, rough, NoV) * specW * ho * ho * rSEnv, 0.14);
+	// Retain color in the thin contact band at grazing angles.
+    float3 Fr = min(ghmpb_wetReflectance(F0s,rough,NoV,frW) * specW * ho * ho * rSEnv, .51);
+    Fr *= 1.-.62*(wet-frW);
+    float pearl = saturate(shoulder * (1.0 - rough) * (.11+.51*pow(1.0-NoV,2)));
+    Fr *= 1.0 + .57*pearl;
+    // The curved shoulder reflects a wider swath of the upper hemisphere.
+    // Damp unresolved ripples with the same derivatives as the specular lobe.
+    float2 gfilm=float2(ddx(hL),ddy(hL));
+    float lip=smoothstep(.09,.74,length(gfilm)/(.12+hL))*smoothstep(.015,.13,hL);
+    float facing=smoothstep(.04,.44, dot(R,Ng));
+    // Curved edges catch the sky on the side facing the viewer.
+    // Avoid tracing a light contour around every drop on soft material.
+    float arc=lerp(.13,1.0,facing)*saturate(lip*.22+meniscusMask*.13);
+    float3 upper=min(ghmpb_shIrradiance(Ng,SC15,SC16,SC17)*GHMPB_INV_PI,1.25);
+    float ridge = smoothstep(.018,.19,dot(Nfluid-Ng,normalize(V+SC2.xyz*.45)));
+    float rollSpec = smoothstep(.06,.32,nxyLen)*ridge*wet;
+    // A broad reflected lobe for finite lights. Direction comes from the
+    // scene key and the posed liquid normal. It has no emissive floor.
+    float3 key=SC2.xyz*rsqrt(max(.0001,dot(SC2.xyz,SC2.xyz)));
+    float lobe=pow(saturate(dot(R,key)),26.0);
+    float3 softKey=min(max(SC3.rgb,0),1.25)*lobe;
+    float redPool = (1.-step(.5,ghmpb_pairCodeAt(max(SC1.y,-spec.r)))) * smoothstep(.45,.87,abs(Ng.z));
+    float edgeLight = .09+.74*ridge;
+    float dome=.28+.64*saturate(dot(R,key));
+    float3 bounce=min(poolLight,1.1)*(.14+.42*dome);
+    float3 sky=max(bounce,upper*(.38+.53*facing));
+    envC=max(envC,sky*(redPool*frW*(1.-.42*rough)));
+    float contact = smoothstep(.012,.22,hL);
+    float keyWide = pow(saturate(dot(R,key)),9.);
+    float3 gleam = min(SC3.rgb,1.45) * (.034*keyWide + .054*lobe);
+    Fr *= 1. + redPool * contact * frW * (.12 + .12 * (1. - NoV));
+    spec += (gleam+ghmpb_skySheen(N,Ng,V,poolLight,hL,rough)) * (frW*rSEnv*redPool*contact/(1.+22.*q.nvar));
+    float3 crestLight = upper*arc*1.45*lerp(1.,edgeLight,redPool) + min(poolLight,1.2)*rollSpec*.40;
+    spec += (crestLight + softKey*.155 + upper*(.003+.022*(1.-NoV))*facing) *
+            (frW*rSEnv/(1.0+18*q.nvar));
 
-	float roughR = lerp(rough, 0.14, gel);
-	float3 Rr = reflect(-V, normalize(Ng + (N - Ng) * 0.42));
+	float roughR = lerp(rough, 0.205, gel);
+	float3 Rr = reflect(-V, normalize(Ng + (N - Ng) * 0.76));
 	float reflConf;
 	float3 reflIn = ssr6(i, P, Rr, roughR, reflConf);
 	// Grazing-Fresnel SSR weight: looking straight down reflects cleanly at ~3% physical Fresnel instead of white veil!
 	float grazingF = pow(1.0 - NoV, 3.0);
-	reflConf *= saturate(1.0 - 1.75 * dot(Rr, Ng)) * lerp(0.06, 0.85, grazingF);
-	reflConf *= ghmpb_pt(385.0, 0.0).w > 0.5 ? 0.35 : 1.0;
+	reflConf *= saturate(1.0 - 0.97 * dot(Rr, Ng)) * lerp(0.60, 0.98, grazingF);
+	reflConf *= ghmpb_pt(385.0, 0.0).w > 0.5 ? 0.72 : 1.0;
 
 #if GHMPB_SHARP
 	float3 coatSpec = spec + envC * Fr + Fr * (reflIn * kS - envC) * reflConf;
@@ -641,8 +680,23 @@ float4 main(PS_INPUT i) : COLOR
 	float3 coatSpec = spec + envC * Fr + Fr * (reflIn - envC) * reflConf;
 #endif
 	// Soft physical highlight shoulder: preserves razor-sharp wet glints without ever blowing a pool out to solid white!
-	coatSpec = max(coatSpec, 0.0);
-	coatSpec = coatSpec / (1.0 + coatSpec * 1.15);
+	// Brighten only wet ridges oriented toward a local light.
+    float wall=(1.-smoothstep(.15,.83,abs(Ng.z)))*saturate(frW*rSEnv);
+    coatSpec *= 1.+wall*(1.12+1.05*arc);
+    coatSpec += (softKey*.12+upper*arc*.28)*(wall/(1.+18.*q.nvar));
+    coatSpec = max(coatSpec, 0.0);
+	// Shape the contrast of live highlights after the probe blend.
+    // Avoid a uniform gray veil on thin and rough films.
+    float brightest=max(coatSpec.r,max(coatSpec.g,coatSpec.b));
+    // Break the uniform sheen of thin porous films. Leave pooled liquid
+    // reflective and preserve the scene colour at the brightest glints.
+    coatSpec *= (.72+.74*saturate(brightest*8.0))/(1.0+1.68*brightest);
+    // Keep a soft sheen over porous, textured ground. Gloss returns
+    // where fresh liquid overtops the nap or grains.
+    float wordP=max(SC2.w,-brightest);
+    float substrate=floor((wordP-1024.*floor(wordP/1024.+1e-4))/32.+.001);
+    float soft=(abs(substrate-6.)<.5 || (substrate>=13. && substrate<=16.)) ? 1. : 0.;
+    coatSpec *= 1.-soft*(.82-.50*smoothstep(.35,2.4,hL));
 
 	if (gDbg > 2.5 && gDbg < 3.5)
 	{

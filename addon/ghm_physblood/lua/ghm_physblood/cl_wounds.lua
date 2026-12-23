@@ -143,7 +143,7 @@ end
 function W.Body(ent)
 	local b = W.bodies[ent]
 	if b then return b end
-	b = { ent = ent, wounds = {}, emitters = {}, dead = false, nextTick = 0, btype = G.BloodTypeOf(ent) or 0, lastCough = 0,
+	b = { ent = ent, npcFlow = G.IsFlowNPC(ent), wounds = {}, emitters = {}, dead = false, nextTick = 0, btype = G.BloodTypeOf(ent) or 0, lastCough = 0,
 		entIndex = ent:EntIndex(), lostML = 0 }
 	b.budget = W.BloodVolume(ent)
 	if ent:IsRagdoll() and not G.LivingRagdoll(ent) then
@@ -185,6 +185,20 @@ local function RegOxy(region, ent)
 end
 W.RegOxy = RegOxy
 
+-- Pigment controls for the existing damage regions. Preserve the old O2
+-- scale for other species and use the same event for colour and spurting.
+local shades={
+    [A.HEAD]={.54,.94}, [A.NECK]={.58,1}, [A.CHEST]={.60,.99},
+    [A.ABDOMEN]={.20,.86}, [A.PELVIS]={.26,.88},
+    [A.UPPERARM]={.46,.95}, [A.FOREARM]={.36,.91}, [A.HAND]={.27,.85},
+    [A.THIGH]={.42,.97}, [A.CALF]={.32,.90}, [A.FOOT]={.23,.83},
+    [A.OTHER]={.38,.92},
+}
+function W.SourceOxy(region,ent,arterial,btype)
+    if (btype or 0)~=0 then return arterial and 1 or RegOxy(region,ent) end
+    local tone=shades[region] or shades[A.OTHER]
+    return math.Clamp(tone[arterial and 2 or 1]+W.OxyBias(ent)*.23,.12,1)
+end
 local function MergeInto(b, e, now)
 	if not e.bone or not e.lpos or e.outlet or e.geyser or (e.start and e.start > now + 0.05) then return nil end
 	local bt = G.Battle and G.Battle.level or 0
@@ -197,7 +211,11 @@ local function MergeInto(b, e, now)
 			and x.emitted < x.reservoir
 			and ((x.bone == e.bone and x.lpos:DistToSqr(e.lpos) < r2) or (#b.emitters >= 6 and x.bone == e.bone)) then
 			x.rate = math.min(x.rate + e.rate, e.kind == "fatal" and 18 or 10)
-			x.reservoir = x.reservoir + e.reservoir
+			if x.oxy and e.oxy then
+                local remaining=math.max(x.reservoir-x.emitted,0)
+                x.oxy=(x.oxy*remaining+e.oxy*e.reservoir)/math.max(.0001,remaining+e.reservoir)
+            end
+            x.reservoir = x.reservoir + e.reservoir
 			x.stop = math.max(x.stop, e.stop)
 			x.radius = math.min(math.max(x.radius or 0.3, e.radius or 0.3) * 1.08, 1.2)
 			x.fatal = x.fatal or e.fatal
@@ -213,7 +231,37 @@ W.stats = W.stats or { merged = 0 }
 
 local function AddEmitter(b, e)
 	local now = CurTime()
-	local m = MergeInto(b, e, now)
+	if e.event and (not G.cv.flesh:GetBool() or not GHMFL or (GHMFL.cv and GHMFL.cv.enable and not GHMFL.cv.enable:GetBool())) then e.event=nil end
+    if e.event then
+        local linked = b.paired
+        if not linked then linked = {} b.paired = linked end
+        local bucket = e.event % 24
+        local site = linked[bucket]
+        if not site or site.id ~= e.event or now-site.time > 2 then
+            site={id=e.event,time=now}
+            linked[bucket]=site
+        end
+        local key=e.kind
+        if e.pellet and e.pellet>0 then key=key..e.pellet end
+        local prev=site[key]
+        if prev then
+            if prev~=e and (prev.emitted or 0)<(prev.reservoir or 0) then
+                if e.rim then
+                    prev.lpos,prev.lnrm,prev.bone=e.lpos,e.lnrm,e.bone
+                    prev.rim=true
+                    prev.ftr,prev.flowPos,prev.lpv,prev.lnv=nil,nil,nil,nil
+                end
+                prev.rate=math.max(e.rate,prev.rate)
+                prev.reservoir=math.max(e.reservoir,prev.reservoir)
+                prev.stop=math.max(e.stop,prev.stop)
+            end
+            W.stats.paired=(W.stats.paired or 0)+1
+            return prev
+        end
+        site[key]=e
+    end
+    local m
+    if not e.event then m=MergeInto(b,e,now) end
 	if m then return m end
 	e.start = e.start or now
 	e.emitted = 0
@@ -404,7 +452,7 @@ function W.ShotWorld(pos, dir, dmg, dmgtype, hitgroup, attacker, btype, ent, reg
 	if head and G.VAT then G.VAT.mute = true end   -- (1.26.8) no fluid bursts from a head hit (see below)
 	local bal, balE = Fo.Ballistic(dmg, dmgtype, attacker)
 	local S = Strength(dmg)
-	local rox = RegOxy(region, ent)
+	local rox = W.SourceOxy(region,ent,false,btype)
 	local cv = G.cv
 	local body = IsValid(ent) and ent or nil
 	local nrm = -dir
@@ -472,7 +520,7 @@ function W.Blast(ent, b, blastPos, dir, dmg, S, btype, fatal, corpseHit, worldDo
 		surf, nrm, s.bone = U.SnapToMesh(ent, surf, nrm, s.bone, true)
 		local lp, ln = U.BoneToLocal(ent, s.bone, surf, nrm)
 		local region = A.RegionFromHit(ent, s.bone, 0)
-		local ox = RegOxy(region)
+		local ox = W.SourceOxy(region,ent,false,btype)
 		if woundMul > 0 then
 			E.Impact(ent, surf, nrm, d * 60, 0.25 * math.sqrt(P) * 0.68, 110 * P * woundMul * 0.42, 2, 0, 1, 0.85, s.bone, { oxy = ox, btype = btype })
 			E.Impact(ent, surf + VectorRand() * 2, nrm, d * 150, (1.2 + 0.6 * math.random()) * 0.68, 190 * P * woundMul * 0.42, 0,
@@ -484,11 +532,11 @@ function W.Blast(ent, b, blastPos, dir, dmg, S, btype, fatal, corpseHit, worldDo
 			if not corpseHit then
 				AddEmitter(b, { kind = "weep", bone = s.bone, lpos = lp, lnrm = ln, rate = 0.45 * P, reservoir = 10 * P, stop = now + 35,
 					surface = 0.75, radius = 0.35, oxy = ox * 0.9 })
-				if wIdx == 1 and P >= 0.75 and G.cv.arterial:GetBool() then
+				if wIdx == 1 and P >= 0.75 and G.cv.arterial:GetBool() and G.cv.sArtery:GetFloat()>0 then
 					local art = math.max(G.cv.sArtery:GetFloat(), 0.6)
 					AddEmitter(b, { kind = "artery", name = "blast", bone = s.bone, lpos = lp, lnrm = ln, rate = 3.6 * P * art,
 						reservoir = 65 * P * art, stop = now + 18, surface = 0.15, radius = 0.4, pulseHz = 1.4, art = art,
-						jet = U.RandRange(170, 290) * math.min(math.sqrt(art), 1.4), oxy = 1.0 })
+						jet = U.RandRange(170, 290) * math.min(math.sqrt(art), 1.4), oxy = W.SourceOxy(region,ent,true,btype) })
 				end
 			end
 		end
@@ -600,13 +648,17 @@ function W.RadialStreaks(fp, up, dir, n, oxy, btype)
 	return n
 end
 
-function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, blastPos, worldDone, entIdx)
+function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, blastPos, worldDone, entIdx, pairID, generation)
+    local birth=G.Render and G.Render.birth
+    if generation and birth and (birth[entIdx] or 0)~=generation and not IsValid(ent)
+        and not G.Render.IdxRag(entIdx,nil) then return end
+    if not generation and birth and entIdx and entIdx>0 then generation=birth[entIdx] or 0 end
 	if (not entIdx or entIdx <= 0) and IsValid(ent) then entIdx = ent:EntIndex() end
 	if G.Render and G.Render.Redirect then ent = G.Render.Redirect(ent, entIdx) end
 	if not G.cv.enable:GetBool() then return end
 	if not IsValid(ent) then
 		if retry and retry > 0 and retry < 12 and entIdx and entIdx > 0 then
-			timer.Simple(0.03, function() W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry + 1, blastPos, worldDone, entIdx) end)
+			timer.Simple(0.03, function() W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry + 1, blastPos, worldDone, entIdx,pairID,generation) end)
 		end
 		return
 	end
@@ -624,7 +676,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 				-- (1.26.8) the bullet's blood flies now, not when the body's bones are ready
 				worldDone = W.ShotWorld(pos, dir, dmg, dmgtype, hitgroup, attacker, btype, ent)
 			end
-			timer.Simple(0.03, function() W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, (retry or 0) + 1, blastPos, worldDone, entIdx) end)
+			timer.Simple(0.03, function() W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, (retry or 0) + 1, blastPos, worldDone, entIdx,pairID,generation) end)
 			return
 		end
 	end
@@ -676,7 +728,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 			end
 		end
 		if not bestW or not bestPos then return end
-		local rox = RegOxy(bestW.region or A.OTHER, ent)
+		local rox = bestW.sourceOxy or W.SourceOxy(bestW.region or A.OTHER,ent,false,btype)
 		if dmg > 25 then
 			Spray({ pos = bestPos + bestNrm * 0.4, dir = bestNrm, cone = 0.65, count = math.floor(2 + 4 * S), speedMin = 40, speedMax = 135,
 				r0 = 0.28, spread = 0.45, owner = ent, oxy = rox, btype = btype, ownerGrace = 0.08 }, cv.sEntry:GetFloat())
@@ -744,7 +796,12 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 		end
 		burstThin = b._burstN >= 3
 	end
-	local plumeMul = burstThin and 0.45 or 1
+	local art = cv.sArtery:GetFloat()
+	local arterial = not burstThin and pen and dmg >= 10 and cv.arterial:GetBool() and art > 0 and math.random() < math.min(1, trauma.artery * 1.45 * math.max(1, art * 0.55))
+    rox=W.SourceOxy(region,ent,arterial,btype)
+    woundX.oxy=rox
+    if Fo then Fo.oxy=rox end
+    local plumeMul = burstThin and 0.45 or 1
 	local hitFlt = (bullet and Fo and not worldDone and Fo.PlumeFilter) and Fo.PlumeFilter(ent, surf, hitPlumeFlt) or nil
 	-- (1.26.6) ballistic class of a bullet hit (pistol, magnum, rifle, sniper, buckshot): how much it throws, whether it
 	-- goes through, and how far the blood from the exit wound reaches
@@ -847,8 +904,9 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 		if not ok then ErrorNoHalt("[GHMPB] screen blood: " .. tostring(err) .. "\n") end
 	end
 
-	local wound = { bone = bone, lpos = lp, lnrm = ln, region = region, S = S, time = now, pen = pen }
+	local wound = { bone = bone, lpos = lp, lnrm = ln, region = region, sourceOxy=rox, arterial=arterial, S = S, time = now, pen = pen }
 	table.insert(b.wounds, wound)
+	if not fatal and GHM_ENDO and GHM_ENDO.NPCReaction and not burstThin then GHM_ENDO.NPCReaction.Begin(b,wound) end
 	if #b.wounds > 12 then table.remove(b.wounds, 1) end
 	local replacedFallback = false
 	if b.dead and b.emitters then
@@ -856,7 +914,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 			if em.fallback then
 				em.bone, em.lpos, em.lnrm = bone, lp, ln
 				em.lpv, em.lnv, em.ftr = nil, nil, nil
-				em.oxy = rox * 0.9
+				em.oxy = rox
 				em.fallback = nil
 				replacedFallback = true
 			end
@@ -864,8 +922,8 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 	end
 	if not corpseHit and (pen or (dmg > 16 and math.random() < math.max(trauma.weep, 0.35))) then
 		-- Living NPC wounds visibly saturate clothing/skin AND actively shed dripping blood trails as the NPC moves
-		AddEmitter(b, { kind = "weep", bone = bone, lpos = lp, lnrm = ln, rate = 0.95 * S, reservoir = 30 * S, stop = now + 55,
-			surface = 0.36, radius = 0.24, oxy = rox * 0.92 })
+		AddEmitter(b, { kind = "weep", event=pairID, bone = bone, lpos = lp, lnrm = ln, rate = 0.95 * S, reservoir = 30 * S, stop = now + 55,
+			surface = 0.36, radius = 0.24, oxy = rox })
 		local deadBody = b.dead or (ent:IsRagdoll() and not G.LivingRagdoll(ent))
 		if deadBody and pen and not fatal and not replacedFallback then
 			local poolMul = cv.poolsize:GetFloat()
@@ -873,15 +931,14 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 			-- (1.26.9d) a shot body keeps bleeding into its pool for longer (the pool keeps flowing out for over a minute)
 			AddEmitter(b, { kind = "fatal", bone = bone, lpos = lp, lnrm = ln, rate = 5.5 * S * rateMul,
 				reservoir = math.min(150 * S * poolMul, Left(b)), stop = now + 75, surface = 0.24, radius = 0.22,
-				oxy = rox * 0.85, fatal = true })
+				oxy = rox, fatal = true })
 		end
 	end
 
-	local art = cv.sArtery:GetFloat()
-	if not burstThin and pen and dmg >= 10 and cv.arterial:GetBool() and art > 0 and math.random() < math.min(1, trauma.artery * 1.45 * math.max(1, art * 0.55)) then
-		AddEmitter(b, { kind = "artery", name = trauma.arteryName, bone = bone, lpos = lp, lnrm = ln, rate = 3.6 * S * art,
+	if arterial then
+		AddEmitter(b, { kind = "artery", event=pairID, name = trauma.arteryName, bone = bone, lpos = lp, lnrm = ln, rate = 3.6 * S * art,
 			reservoir = 85 * S * art, stop = now + 36, surface = 0.22, radius = 0.38, pulseHz = 1.35, art = art,
-			jet = U.RandRange(165, 295) * math.min(math.sqrt(art), 1.45), oxy = 1.0 })
+			jet = U.RandRange(165, 295) * math.min(math.sqrt(art), 1.45), oxy = rox })
 	end
 
 	-- (1.26.7) spurts from the wound after the hit (Universal Directional Blood style): out of the exit wound along the
@@ -890,7 +947,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 	-- (1.26.8) and the killing shot that reaches this client after the body became its ragdoll: it hit a living body
 	if not burstThin and pen and bullet and dmg >= 10 and not corpseHit
 		and (fatal or (not b.dead and not (ent:IsRagdoll() and not G.LivingRagdoll(ent))))
-		and cv.arterial:GetBool() then
+		and cv.arterial:GetBool() and art>0 then
 		local xlp, xln
 		if exitWound and exitWound.xb then xlp, xln = U.BoneToLocal(ent, exitWound.xb, exitWound.ex, exitWound.en) end
 		if xlp and xln then W.AddSpurts(b, ent, exitWound.xb, xlp, xln, dir, dmg, rox)
@@ -994,6 +1051,7 @@ function W.OnDeath(ent, region, bloodless, retry, entIdx)
 	if b.dead then return end
 	b.dead = true
 	b.deathTime = CurTime()
+	if GHM_ENDO and GHM_ENDO.NPCReaction then GHM_ENDO.NPCReaction.Stop(ent) end
 	region = region or b.lastRegion
 	local now = CurTime()
 	local poolMul = G.cv.poolsize:GetFloat()
@@ -1016,7 +1074,7 @@ function W.OnDeath(ent, region, bloodless, retry, entIdx)
 		local w = ws[k]
 		-- (1.26.9d) bleeding out takes longer (120 s, was 60): the pool round a body keeps growing for a couple of minutes
 		AddEmitter(b, { kind = "fatal", bone = w.bone, lpos = w.lpos, lnrm = w.lnrm, rate = 12 / n * rateMul, reservoir = total / n,
-			stop = now + 120, surface = 0.5, radius = 0.45, oxy = RegOxy(w.region, ent) * 0.9, fatal = true })
+			stop = now + 120, surface = 0.5, radius = 0.45, oxy = w.sourceOxy or W.SourceOxy(w.region,ent,w.arterial,b.btype), fatal = true })
 	end
 	local sk = A.GetSkeleton(ent)
 	if n == 0 and not bloodless and (b.lostML or 0) <= 0.01 then
@@ -1048,10 +1106,10 @@ function W.OnDeath(ent, region, bloodless, retry, entIdx)
 			kind = "fatal", bone = fbone, lpos = flp, lnrm = fln,
 			rate = 7.5 * rateMul, reservoir = total * 0.65,
 			stop = now + 90, surface = 0.45, radius = 0.38,
-			oxy = RegOxy(freg, ent) * 0.88, fatal = true, fallback = true,
+			oxy = W.SourceOxy(freg,ent,false,b.btype), fatal = true, fallback = true,
 		})
 	end
-	if G.cv.geyser:GetBool() and G.cv.arterial:GetBool() and not bloodless and ws[1] then
+	if G.cv.geyser:GetBool() and G.cv.arterial:GetBool() and G.cv.sArtery:GetFloat()>0 and not bloodless and ws[1] then
 		local w = ws[1]
 		local reg = w.region or region
 		if reg == A.NECK or reg == A.HEAD or reg == A.CHEST or reg == A.ABDOMEN then
@@ -1059,7 +1117,7 @@ function W.OnDeath(ent, region, bloodless, retry, entIdx)
 			AddEmitter(b, { kind = "artery", geyser = true, bone = w.bone,
 				lpos = w.lpos, lnrm = w.lnrm,
 				rate = 7 * art, reservoir = 120 * art, start = now + 0.05, stop = now + 9, surface = 0.05, radius = 0.45,
-				pulseHz = 1.7, jet = U.RandRange(260, 360) * math.min(math.sqrt(art), 1.25), up = 1.0, oxy = 1.0 })
+				pulseHz = 1.7, jet = U.RandRange(260, 360) * math.min(math.sqrt(art), 1.25), up = 1.0, oxy = W.SourceOxy(reg,ent,true,b.btype) })
 		end
 	end
 	local hb = sk and (sk.head or sk.headGuess)
@@ -1099,7 +1157,7 @@ end
 -- bullet's path (out of the exit wound; back towards the shooter from an entry wound) mixed with the way the wound faces
 -- (60 : 40) and the way the body moves. They follow the wound's bone,
 -- onto the ragdoll if the body dies. Each gush is a short stream (cl_streams.lua) breaking into drops.
-local cvSpurts = CreateClientConVar("ghmpb_spurts", "1", true, false, "GHM PhysBlood: spurts from gunshot wounds after the hit (0 = off, 1 = normal, up to 3 = more)", 0, 3)
+local cvSpurts = CreateClientConVar("ghmpb_spurts", "1", true, false, "GHM PhysBlood: spurts from gunshot wounds after the hit (0 = off, 1 = normal, up to 3 = more)", 0)
 W.cvSpurts = cvSpurts
 
 function W.AddSpurts(b, ent, bone, lp, ln, dir, dmg, oxy)
@@ -1144,7 +1202,69 @@ function W.AddSpurts(b, ent, bone, lp, ln, dir, dmg, oxy)
 		shot = Vector(dir), dmg = dmg, rate = 0, reservoir = 1e9, stop = now + 22, surface = 0, radius = 0.34, oxy = oxy or 0.9 })
 end
 
-local function Spurt(b, ent, e, now, dt, vel, cf)
+function W.Pulse(ent,now)
+    local b = W.bodies[ent]
+    if not b or not G.cv.flesh:GetBool() or not G.cv.enable:GetBool() or not G.cv.npcflow:GetBool() or (G.Lite and G.Lite.on) then return end
+    local start = b.deathTime or b.corpseT0
+    local age = start and math.max(0,now-start) or 0
+    local left = Left(b)/math.max(1,b.budget or 4000)
+    local pressure = math.max(0,1-age/7)^2
+    local speed = (1.4+math.min((b.lostML or 0)/2200,.85))*(.55+.45*pressure)
+    local phase = ((b.flowPhase or (b.entIndex*.618034)%1)+speed*math.min(.3,math.max(0,now-(b.flowTime or b.lastTick or now))))%1
+    local curve = G.Forensic and G.Forensic.ArterialPulse
+    local pulse = curve and curve(phase) or math.max(0,math.sin(phase*math.pi*2))^2
+    return pressure>0 and speed*60 or 0,pressure,left,pulse,phase
+end
+
+local function FlowCycle(b, now, dt)
+	if not (b.npcFlow or b.ent.ghmpbNPCFlow or b.fleshLinked) or not G.cv.npcflow:GetBool() then return end
+	local age = (b.deathTime or b.corpseT0) and math.max(0, now - (b.deathTime or b.corpseT0))
+	local pressure = age and math.max(0, 1 - age / 7)^2 or 1
+	local speed = 1.4 + math.min((b.lostML or 0) / 2200, .85)
+	local step = dt * speed * (.55 + .45 * pressure)
+	local phase = b.flowPhase or (b.entIndex * .618034) % 1
+	b.flowPhase = (phase + step) % 1
+    b.flowTime=now
+	local sample = (phase + step * .5) % 1
+	local pulse = G.Forensic and G.Forensic.ArterialPulse
+	if pulse then
+		local spring = (pulse((phase + step * .16) % 1) + pulse(sample) + pulse((phase + step * .84) % 1)) / 3
+		return sample, pressure, spring
+	end
+	return sample, pressure, math.max(0,math.sin(sample*math.pi*2))^2
+end
+
+local function SiteMotion(e, ent, pos, root, now)
+	local prev, at = e.flowPos, e.flowAt
+	e.flowPos, e.flowAt = pos, now
+	local dt = at and now - at or 0
+	local influence = G.cv.motion:GetFloat()
+	if prev and e.flowEnt == ent and dt >= .015 and dt < .45 and influence > 0 then
+		local raw = (pos - prev) / dt
+		local localV = raw - root
+		if localV:LengthSqr() < 360 * 360 then
+			local old = e.flowVel or root
+			local v = old + (root + localV * influence - old) * (1 - math.exp(-dt * 13))
+			local a = (v - old) / dt
+			e.flowVel = v
+			local strength = math.Clamp((a:Length() - 70) / 610, 0, 1) * influence
+			if strength > 0 then return v, strength, a:GetNormalized() end
+			return v, 0
+		end
+	end
+	e.flowEnt, e.flowVel = ent, root
+	return root, 0
+end
+
+local function FlowTangent(n, shake, accel)
+	local down = DownTangent(n)
+	if not accel then return down end
+	local side = accel - n * accel:Dot(n)
+	local v = down - side * (.8 * shake)
+	return v:LengthSqr() > .001 and v:GetNormalized() or down
+end
+
+local function Spurt(b, ent, e, now, dt, vel, cf, dynamic)
 	local P, Fo = G.Particles, G.Forensic
 	if not e.burstEnd then
 		if (e.n or 0) <= 0 then e.stop = 0 return end
@@ -1162,6 +1282,7 @@ local function Spurt(b, ent, e, now, dt, vel, cf)
 	if now >= e.burstEnd then e.burstEnd = nil return end
 	local pos, nrm = EmitterFrame(ent, e)
 	if not pos then return end
+	if dynamic then vel = SiteMotion(e, ent, pos, vel, now) end
 	nrm = nrm or -e.shot
 	local d = e.shot * 0.6 + nrm * 0.4 + e.jit
 	d:Normalize()
@@ -1182,7 +1303,7 @@ local function Spurt(b, ent, e, now, dt, vel, cf)
 			if not IsValid(ent) then return nil end
 			local p, n = EmitterFrame(ent, e)
 			if not p then return nil end
-			return p + (n or d0) * 0.3, d0 * speed + ent:GetVelocity()
+			return p + (n or d0) * 0.3, d0 * speed + (dynamic and e.flowVel or ent:GetVelocity())
 		end, b.btype, ent, 0.8, e.burstEnd - now)
 	end
 	local em = G.Gov and G.Gov.EmitMul(pos) or 1
@@ -1199,36 +1320,50 @@ end
 local floorEnt
 local floorTrace = { mask = MASK_SOLID, filter = function(e) return not IsValid(e) or (e ~= floorEnt and not (e:IsNPC() or e:IsPlayer() or e:IsRagdoll())) end }
 
+local contactTrace={mask=floorTrace.mask,filter=floorTrace.filter}
+contactTrace.start,contactTrace.endpos,contactTrace.output=Vector(),Vector(),{}
 local CONTACT_R = 14
 local function Contacts(b, ent)
 	local now = CurTime()
 	if b.contacts and now < (b.contactsT or 0) then return b.contacts end
 	b.contactsT = now + 0.75
-	local list = {}
+	local list=b.contacts or {}
+    local count=0
 	local sk = A.GetSkeleton(ent)
 	if sk then
-		local bones = {}
+		local bones=sk.contactBones
+        if not bones then
+        bones={}
+        sk.contactBones=bones
 		for _, bb in ipairs({ sk.head or sk.headGuess or -1, sk.neck or -1, sk.chest or -1, sk.abdomen or -1, sk.pelvis or -1 }) do
 			if bb >= 0 then bones[#bones + 1] = bb end
 		end
 		for _, r in ipairs({ A.UPPERARM, A.THIGH, A.FOREARM, A.CALF, A.HAND, A.FOOT }) do
 			for _, bb in ipairs(sk.regions[r] or {}) do if #bones < 24 then bones[#bones + 1] = bb end end
 		end
-		for _, bone in ipairs(bones) do
+		end
+        for _, bone in ipairs(bones) do
 			local m = ent:GetBoneMatrix(bone)
 			if m then
 				local p = m:GetTranslation()
 				floorEnt = ent
-				floorTrace.start = p + Vector(0, 0, 2)
-				floorTrace.endpos = p - Vector(0, 0, 16)
-				local tr = util.TraceLine(floorTrace)
-				if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.5 and p.z - tr.HitPos.z < 12 then
-					list[#list + 1] = { pos = tr.HitPos, n = tr.HitNormal, tr = tr }
+				local x,y,z=p:Unpack()
+                contactTrace.start:SetUnpacked(x,y,z+2)
+                contactTrace.endpos:SetUnpacked(x,y,z-16)
+                local tr=contactTrace.output
+                util.TraceLine(contactTrace)
+                if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.5 and p.z - tr.HitPos.z < 12 then
+					count=count+1
+                    local site=list[count]
+                    if not site then site={} list[count]=site end
+                    contactTrace.output=site.tr or {}
+                    site.pos,site.n,site.tr=tr.HitPos,tr.HitNormal,tr
 				end
 			end
 		end
 	end
-	b.contacts = list
+	for i=#list,count+1,-1 do list[i]=nil end
+    b.contacts = list
 	return list
 end
 
@@ -1282,37 +1417,59 @@ local function Tick(b, dt)
 	local oxySum, oxyW = 0, 0
 	local left = Left(b)
 	local cf = W.CorpseFactor(b)
+	local phase, pressure, pulse = FlowCycle(b, now, dt)
+	local rootVel = vel
+	local sharedLoss = phase and (b.lostML or 0)
 	if left <= 0 or cf <= 0 then
 		for i = #b.emitters, 1, -1 do b.emitters[i] = nil end
 	end
 	for i = #b.emitters, 1, -1 do
 		local e = b.emitters[i]
-		if now > e.stop or e.emitted >= e.reservoir then
+		if now > e.stop or e.emitted >= e.reservoir or ((e.kind=="artery" or e.kind=="spurt") and (not G.cv.arterial:GetBool() or G.cv.sArtery:GetFloat()<=0)) then
 			table.remove(b.emitters, i)
 		elseif e.kind == "spurt" then
-			if now >= e.start and cf > 0 then Spurt(b, ent, e, now, dt, vel, cf) end
+			if now >= e.start and cf > 0 then
+				Spurt(b, ent, e, now, dt, rootVel, cf, phase)
+				left = Left(b)
+			end
 		elseif now >= e.start then
 			local rate = e.rate
 			local Fo = G.Forensic
 			if e.kind == "artery" and Fo and not e.geyser then
-				e.phase = ((e.phase or 0) + dt * (e.hz or 1.4)) % 1
-				local jet, flowRel, hz = Fo.Arterial(b.lostML or 0, e.phase, e.art or 1)
+				e.phase = phase or ((e.phase or 0) + dt * (e.hz or 1.4)) % 1
+				local jet, flowRel, hz = Fo.Arterial(sharedLoss or b.lostML or 0, e.phase, e.art or 1, pulse)
 				e.hz = hz
-				local alive = b.dead and math.max(0, 1 - (now - b.deathTime) / 8) or 1
+				local alive = pressure or (b.dead and math.max(0, 1 - (now - b.deathTime) / 8) or 1)
 				rate = rate * ((0.15 + 0.85 * flowRel) * alive + 0.04)
-				e.jetNow = jet * (0.3 + 0.7 * alive)
+				e.jetNow = jet * (phase and math.sqrt(alive) * (.5 + .5 * math.min(1, pulse * 2.85)) or (0.3 + 0.7 * alive))
 			elseif e.kind == "artery" then
 				local beat = math.max(0, math.sin((now - e.start) * e.pulseHz * math.pi * 2)) ^ 2
 				local alive
 				if e.geyser then alive = math.max(0, 1 - (now - e.start) / math.max(e.stop - e.start, 1)) ^ 0.6
 				else alive = b.dead and math.max(0, 1 - (now - b.deathTime) / 8) or 1 end
+				if phase and not e.geyser then beat, alive = pulse, pressure end
 				rate = rate * (0.15 + 0.85 * beat * alive)
-				e.jetNow = e.jet * (0.35 + 0.65 * beat) * (0.3 + 0.7 * alive)
+				e.jetNow = e.jet * (0.35 + 0.65 * beat) * (phase and not e.geyser and math.sqrt(alive) or (0.3 + 0.7 * alive))
 			elseif e.fatal then
 				local t = now - e.start
 				local ramp = math.Clamp(t / 2.8, 0.08, 1.0)
 				ramp = ramp * ramp * (3 - 2 * ramp)
 				rate = rate * (1.75 * ramp) * math.exp(-math.max(t - 1.5, 0) / 55)
+			end
+			-- Slow seepage wells in waves and tapers off before the emitter expires.
+			if e.kind == "weep" or e.kind == "fatal" then
+				local age = now - e.start
+				local wave = age * 5.3 + (e.bone or 0) * .63
+				local tail = math.Clamp((e.stop - now) / math.max(.01, math.min(3, (e.stop - e.start) * .22)),0,1)
+				local ripple = .18 * math.sin(wave) + .08 * math.sin(wave * 1.72)
+				if phase then
+					ripple = ripple * .27 + (pulse - .23) * pressure * .48
+					if G.cv.coag:GetBool() then
+						local gel = math.Clamp(age / math.max(G.CoagTime(), 1), 0, 1)
+						tail = tail * (1 - gel * gel * .65)
+					end
+				end
+				rate = rate * (1 + ripple) * tail * (2-tail)
 			end
 			local ml = math.min(rate * cf * dt, e.reservoir - e.emitted, left)
 			left = left - ml
@@ -1321,6 +1478,9 @@ local function Tick(b, dt)
 			local mm3 = ml * 1000
 			local pos, nrm = EmitterFrame(ent, e)
 			if pos and mm3 > 0 then
+				local vel, shake, accel = rootVel, 0, nil
+				if phase and not e.outlet then vel, shake, accel = SiteMotion(e, ent, pos, rootVel, now) end
+				local atRest = phase and e.kind == "artery" and not e.geyser and pressure < .07
 				oxySum = oxySum + e.oxy * mm3 oxyW = oxyW + mm3
 				local floorFrac = 0
 				local tr = e.ftr
@@ -1390,23 +1550,79 @@ local function Tick(b, dt)
 					end
 				end
 				local rest = mm3 * (1 - floorFrac)
-				local surfaceVol = rest * e.surface
+				local cover = 0
+				if phase and not b.dead and d and GHM_ENDO and GHM_ENDO.NPCReaction and rest>0 then
+					rest,cover = GHM_ENDO.NPCReaction.Cover(b,e,pos,rest)
+					if cover>0 and e.jetNow then e.jetNow = e.jetNow*(1-.83*cover) end
+				end
+				-- A fresh wound first wets its lower lip. Downward faces release beads earlier.
+                local well = math.Clamp(1-(now-e.start)/1.35,0,1)
+                local facing = math.Clamp((nrm and nrm.z or 0)*.5+.5,0,1)
+                local hold = (e.kind == "weep" or e.kind == "fatal") and (.12+.27*well)*facing or 0
+                if phase then
+					hold = hold + (.10 + .14 * well) * facing - .18 * shake + .45 * cover
+					if atRest then
+						hold = hold + .28
+					elseif e.kind == "artery" and not e.geyser then
+						hold = hold + .22 * (1 - math.min(1, pulse * 3))
+					end
+				end
+				local surfaceVol = rest * math.Clamp(e.surface + (1-e.surface)*hold,0,1)
+				local compact = phase and not G.cv.classicstains:GetBool() and (1-G.cv.stainsize:GetFloat()) or 0
+				surfaceVol = surfaceVol * math.max(.28,1-1.28*compact)
 				local free = rest - surfaceVol
 				if d then
 					e.surfAcc = (e.surfAcc or 0) + surfaceVol
 					local restBody = (b.dead or ent:IsRagdoll()) and vel:Length2DSqr() < 25
-					local surfCap = restBody and 55 or 38
+					local thin = not G.cv.classicstains:GetBool() and (ent:IsRagdoll() or ent:IsNPC() or ent:IsNextBot() or ent:IsPlayer() or ent:GetClass()=="class C_ClientRagdoll")
+            local size = thin and math.Clamp(G.cv.stainsize:GetFloat() / .89,.42,3) or 1
+            local surfCap = (restBody and 55 or 38) * (1-.32*well) * math.max(.28,1-1.50*compact) * (1-math.min(.32,compact)*(1-well))
 					if now >= (e.surfT or 0) or e.surfAcc > surfCap then
-						e.surfT = now + (restBody and 0.45 or 0.24) * (G.Gov and G.Gov.WoundTickMul(ent) or 1)
+						e.surfT = now + (restBody and 0.34 or 0.19) * (1-.48*well) * (G.Gov and G.Gov.WoundTickMul(ent) or 1)
 						local feed = math.min(e.surfAcc, surfCap)
-						local dn = DownTangent(nrm or Vector(0, 0, 1))
-						E.Impact(ent, pos, nrm, dn * 44, math.min(e.radius or 0.22, 0.20), feed, 1, 0, 2.6, 0.28, e.bone, { oxy = e.oxy, btype = b.btype })
+                if thin then
+                    local source = e.kind == "artery" and 6.6 or 4.1
+                    local elapsed = math.Clamp(now - (e.lastClothFeed or (now-.14)),0,.35)
+                    feed = math.min(feed, source * size * size * elapsed / .2)
+                    e.lastClothFeed = now
+                end
+						local dn = FlowTangent(nrm or Vector(0, 0, 1), shake, accel)
+						local load = math.Clamp(feed/(thin and math.min(surfCap,6*size*size) or surfCap),0,1)
+                        local run = math.sqrt(math.max(0, 1-(nrm and nrm.z or 1)^2))*load
+                        local front = pos
+                        if compact>0 and nrm and e.bone and not restBody and not b.dead and not e.outlet and not e.geyser and e.kind~="artery" then
+                            local scale = math.Clamp(ent:GetModelScale(),.25,4)
+                            local last = e.runFrontAt and now-e.runFrontAt or 0
+                            local length = last<.52 and e.runFront or 0
+                            if last>=.52 then e.runLength = 0 end
+                            local carry = run*(1-.82*shake)*(1-.7*cover)
+                            local target = math.min(1,compact*3)*carry*1.14
+                            local step = math.min(.38,last*(.52+1.65*carry))
+                            length = math.Approach(length,target,step)
+                            if length>=target and target>.36 then
+                                e.runLength = length
+                                length = 0
+                            else
+                                e.runLength = math.max(length,(e.runLength or 0)-step*.22)
+                            end
+                            e.runFront, e.runFrontAt = length,now
+                            if length>.04 then
+                                local cross = nrm:Cross(dn)
+                                local offset = .085*math.sin(2.4*length+.71*e.bone)*math.min(length,1)
+                                local delta = (dn*length+cross*offset)*scale
+                                if delta.z<0 then front = pos+delta end
+                            end
+                        end
+                        local width = math.min(e.radius or .22,.23)*(.8+.24*load)
+                if thin then width = math.min(width, (.073+.029*load) * size * math.Clamp(ent:GetModelScale(),.25,4)) end
+                local ok = feed > 0 and E.Impact(ent, front, nrm, dn*(13+33*run+22*shake), width, feed, 1, 0, 1.18+1.92*run, .28, e.bone, { oxy=e.oxy, btype=b.btype })
+                        if ok == false then feed = 0 end
 						free = free + (e.surfAcc - feed)
 						e.surfAcc = 0
 					end
 				else free = rest end
 				if G.Trails and free > 0 and nrm then free = free - G.Trails.Take(b, ent, e, pos, nrm, vel, free, dt) end
-				if e.kind == "artery" then
+				if e.kind == "artery" and not atRest then
 					e.acc = e.acc + free
 					local jet = e.jetNow or e.jet
 					local em = G.Gov and G.Gov.EmitMul(pos) or 1
@@ -1418,8 +1634,9 @@ local function Tick(b, dt)
 							if not IsValid(ent) then return nil end
 							local p, n = EmitterFrame(ent, e)
 							if not p or not n then return nil end
-							return p + n * 0.3, (n + up):GetNormalized() * (e.jetNow or e.jet or 0) + ent:GetVelocity()
-						end, b.btype, ent, e.geyser and 1.25 or 1, 0.16)
+							return p + n * 0.3, (n + up):GetNormalized() * (e.jetNow or e.jet or 0) + (phase and e.flowVel or ent:GetVelocity())
+						end, b.btype, ent, e.geyser and 1.25 or (phase and (.53 + .47 * math.sqrt(pulse)) or 1),
+							phase and not e.geyser and .11 or .16)
 					end
 					if G.VAT and e.acc > vmin and (e.jetNow or e.jet or 0) > 80 then
 						G.VAT.OnJet(e, pos + nrm * 0.3, (nrm + Vector(0, 0, 0.25 + (e.up or 0))):GetNormalized(), jet, b.btype, ent, e.bone)
@@ -1434,11 +1651,11 @@ local function Tick(b, dt)
 						e.acc = e.acc - v
 						local dir = U.ConeDir((nrm + Vector(0, 0, 0.25 + (e.up or 0))):GetNormalized(), e.geyser and 0.2 or 0.12)
 						P.Spawn({ pos = pos + nrm * 0.3, vel = dir * jet * U.RandRange(0.8, 1.1) + vel, r = (v / 4.18879) ^ (1 / 3),
-							owner = ent, oxy = 1, btype = b.btype, stretch = U.RandRange(1.8, 3.2), spin = U.RandRange(-20, 20), ownerGrace = 0.15 })
+							owner = ent, oxy = e.oxy or 1, btype = b.btype, stretch = U.RandRange(1.8, 3.2), spin = U.RandRange(-20, 20), ownerGrace = 0.15 })
 						if Fo and math.random() < 0.3 / em then
 							local rd = U.ConeDir(dir, 0.3)
 							P.Spawn({ pos = pos + nrm * 0.4, vel = rd * jet * U.RandRange(0.6, 1.0) + vel, r = Fo.Diameter("arterialRain") * 0.5,
-								owner = ent, oxy = 1, btype = b.btype, stretch = 1.4, spin = 0, ownerGrace = 0.15 })
+								owner = ent, oxy = e.oxy or 1, btype = b.btype, stretch = 1.4, spin = 0, ownerGrace = 0.15 })
 						end
 					end
 				else
@@ -1449,14 +1666,16 @@ local function Tick(b, dt)
 							if not IsValid(ent) then return nil end
 							local p, n = EmitterFrame(ent, e)
 							if not p or not n then return nil end
-							return p + n * 0.2, ent:GetVelocity() + n * 14
+							return p + n * 0.2, (phase and e.flowVel or ent:GetVelocity()) + n * 14
 						end, b.btype, ent, math.Clamp(free / dt / 900, 0.4, 0.75), 0.16)
 					end
 					local em = G.Gov and G.Gov.EmitMul(pos) or 1
 					local dripThresh = ((e.kind == "weep") and 22 or 28) * math.max(em, 1)
+                    dripThresh = dripThresh * (.78+.46*facing+.26*well) * (e.beadScale or 1) * (1 - .38*shake)
 					if e.acc > dripThresh then
+                        e.beadScale = .85+.3*U.RandRange(0,1)
 						local wn = nrm or Vector(0, 0, -1)
-						local dn = DownTangent(wn)
+						local dn = FlowTangent(wn, shake, accel)
 						if wn.z > 0.9 then
 							local out = pos - ent:WorldSpaceCenter()
 							out.z = 0
@@ -1466,15 +1685,19 @@ local function Tick(b, dt)
 						if sp then
 							P.Spray({ pos = pos + wn * 0.4, dir = wn, cone = 0.4, count = 6, speedMin = 50, speedMax = 160, r0 = 0.45,
 								spread = 0.5, owner = ent, oxy = e.oxy, btype = b.btype, ownerGrace = 0.18, base = vel })
-						elseif not b.dead and not ent:IsRagdoll() and vel:Length2DSqr() > 324 then
+						elseif shake > .42 or (not b.dead and not ent:IsRagdoll() and vel:Length2DSqr() > 324) then
 							-- Wounded living NPC on the move: shed velocity-inheriting drops clear of the body hull
 							local dropR = math.Clamp((e.acc / 4.18879) ^ (1 / 3), 1.15, 2.35)
 							P.Spawn({ pos = pos + wn * 0.7 + dn * 0.6,
-								vel = vel * 0.85 + wn * 14 + Vector(U.RandRange(-10, 10), U.RandRange(-10, 10), -22),
+								vel = vel * 0.85 + wn * 14 + dn * (shake*16) + Vector(U.RandRange(-10, 10), U.RandRange(-10, 10), -22),
 								r = dropR, owner = ent, oxy = e.oxy, btype = b.btype, stretch = 1.45, spin = U.RandRange(-10, 10), ownerGrace = 0.22 })
 						else
 							-- Offset hanging drip cleanly off the body/torso hull so drops detach and fall visibly to the floor
-							P.Hang(pos + wn * 0.6 + dn * 0.8, vel + wn * 6 + dn * 4, e.acc, ent, e.oxy, b.btype)
+							local edge = pos
+                            if compact>0 and e.runFrontAt and e.runLength and now-e.runFrontAt<.4 and not b.dead and not ent:IsRagdoll() and dn.z<-.12 then
+                                edge = edge+dn*(e.runLength*math.Clamp(ent:GetModelScale(),.25,4))
+                            end
+                            P.Hang(edge + wn * 0.6 + dn * 0.8, vel + wn * 6 + dn * 4, e.acc, ent, e.oxy, b.btype)
 						end
 						e.acc = 0
 					end
@@ -1516,7 +1739,7 @@ function W.Stump(ent, bone, wpos, wnrm, region, S, limb)
 	if not lp then return end
 	local now = CurTime()
 	local cv = G.cv
-	local rox = RegOxy(region, ent)
+	local rox = W.SourceOxy(region,ent,false,btype)
 	local art = cv.sArtery:GetFloat()
 	S = S * cv.bleed:GetFloat()
 	if limb then
@@ -1530,7 +1753,7 @@ function W.Stump(ent, bone, wpos, wnrm, region, S, limb)
 		if (strong or weak) and cv.arterial:GetBool() and art > 0 then
 			AddEmitter(b, { kind = "artery", name = "stump", bone = bone, lpos = lp, lnrm = ln, rate = (strong and 5.0 or 2.2) * S * art,
 				reservoir = (strong and 140 or 50) * S * art, stop = now + 35, surface = 0.15, radius = 0.5, pulseHz = 1.3, art = art,
-				jet = U.RandRange(120, 240) * math.min(math.sqrt(art), 1.4) * (strong and 1 or 0.7), oxy = 1.0 })
+				jet = U.RandRange(120, 240) * math.min(math.sqrt(art), 1.4) * (strong and 1 or 0.7), oxy = W.SourceOxy(region,ent,true,btype) })
 		end
 	end
 	Spray({ pos = wpos + wnrm * 0.5, dir = wnrm, cone = 0.7, count = math.floor((limb and 8 or 14) + 16 * S), speedMin = 50,
@@ -1555,7 +1778,14 @@ function W.MoveEmitters(from, to, bones)
 			table.insert(nb.emitters, e)
 		end
 	end
-	if nb then nb.btype = b.btype nb.deathTime = nb.deathTime or CurTime() nb.dead = true end
+	if nb then
+        nb.btype,nb.dead,nb.deathTime = b.btype,true,b.deathTime or b.corpseT0 or CurTime()
+        nb.flowPhase,nb.flowTime,nb.fleshLinked = b.flowPhase,b.flowTime,b.fleshLinked
+        for _,e in ipairs(nb.emitters) do
+            e.ftr,e.ftrP,e.flowPos,e.flowVel,e.flowEnt=nil,nil,nil,nil,nil
+            e.runoffStart,e.poolStart=nil,nil
+        end
+    end
 end
 
 function W.Update()
@@ -1585,6 +1815,7 @@ function W.Update()
 end
 
 function W.OnTransfer(from, to, living)
+	if GHM_ENDO and GHM_ENDO.NPCReaction and from then GHM_ENDO.NPCReaction.Stop(from) end
 	local b = W.bodies[from]
 	if not b then return end
 	W.bodies[from] = nil
@@ -1595,8 +1826,23 @@ function W.OnTransfer(from, to, living)
 		while #b.wounds > 12 do table.remove(b.wounds, 1) end
 		while #b.emitters > 8 do table.remove(b.emitters, 1) end
 		b.lostML = (b.lostML or 0) + (old.lostML or 0)
+        if old.paired then
+            b.paired=b.paired or {}
+            for k,site in pairs(old.paired) do
+                if not b.paired[k] or b.paired[k].time<site.time then b.paired[k]=site end
+            end
+        end
+        b.fleshLinked=b.fleshLinked or old.fleshLinked
+        b.flSites=b.flSites or old.flSites
 	end
 	b.ent = to
+	if b.npcFlow then
+		to.ghmpbNPCFlow = true
+		for _, e in ipairs(b.emitters) do
+			e.flowPos, e.flowVel, e.flowAt, e.flowEnt = nil, nil, nil, nil
+			e.ftr, e.ftrP, e.runoffStart, e.poolStart, e.trailPh = nil, nil, nil, nil, nil
+		end
+	end
 	b.entIndex = to:EntIndex()
 	b.orphan = nil
 	if living then
@@ -1621,7 +1867,10 @@ end
 function W.OnDomainRemoved(ent) end
 function W.OnForeignBlood(ent, p, tr) end
 
-function W.Clear() W.bodies = {} end
+function W.Clear()
+	if GHM_ENDO and GHM_ENDO.NPCReaction then GHM_ENDO.NPCReaction.Clear() end
+	W.bodies = {}
+end
 
 -- (1.26.8) GHM: "when giving a headshot there is a water ripple particle effect, big one and small, please remove
 -- that". While a head hit is worked out the fluid bursts are muted (G.VAT.mute, set above where the region is known:

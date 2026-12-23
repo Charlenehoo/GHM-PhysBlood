@@ -14,15 +14,24 @@ local CLOTH = { "sheet", "shirt", "pant", "jacket", "cloth", "uniform", "vest", 
 local METAL = { "metal", "armor", "armour", "helmet", "steel", "plate", "combine_soldier", "police", "robot", "mech", "gasmask", "mask" }
 
 E.modelInfo = E.modelInfo or {}
-local function triArea(a, b, c) return (b - a):Cross(c - a):Length() * 0.5 end
+local function triArea(a,b,c)
+    local ax,ay,az=a:Unpack()
+    local x,y,z=b:Unpack()
+    local u,v,w=c:Unpack()
+    x,y,z=x-ax,y-ay,z-az
+    u,v,w=u-ax,v-ay,w-az
+    local nx,ny,nz=y*w-z*v,z*u-x*w,x*v-y*u
+    return math.sqrt(nx*nx+ny*ny+nz*nz)*.5
+end
 
 local UVG = 64
+local uvMin,uvMax,uvFloor,uvCeil = math.min,math.max,math.floor,math.ceil
 local function UVRaster(cells, ua, va, ub, vb, uc, vc)
 	local ax, ay, bx, by, cx, cy = ua * UVG, va * UVG, ub * UVG, vb * UVG, uc * UVG, vc * UVG
-	local x0 = math.max(math.floor(math.min(ax, bx, cx)), 0)
-	local x1 = math.min(math.ceil(math.max(ax, bx, cx)) - 1, UVG - 1)
-	local y0 = math.max(math.floor(math.min(ay, by, cy)), 0)
-	local y1 = math.min(math.ceil(math.max(ay, by, cy)) - 1, UVG - 1)
+	local x0 = uvMax(uvFloor(uvMin(ax, bx, cx)), 0)
+	local x1 = uvMin(uvCeil(uvMax(ax, bx, cx)) - 1, UVG - 1)
+	local y0 = uvMax(uvFloor(uvMin(ay, by, cy)), 0)
+	local y1 = uvMin(uvCeil(uvMax(ay, by, cy)) - 1, UVG - 1)
 	local hit = false
 	for y = y0, y1 do
 		local py = y + 0.5
@@ -35,7 +44,7 @@ local function UVRaster(cells, ua, va, ub, vb, uc, vc)
 		end
 	end
 	if not hit then
-		local mx, my = math.floor((ax + bx + cx) / 3), math.floor((ay + by + cy) / 3)
+		local mx, my = uvFloor((ax + bx + cx) / 3), uvFloor((ay + by + cy) / 3)
 		if mx >= 0 and mx < UVG and my >= 0 and my < UVG then cells[my * UVG + mx] = true end
 	end
 end
@@ -56,15 +65,15 @@ local function Mirrored(st)
 end
 E.UVRaster, E.UVStats, E.Mirrored = UVRaster, UVStats, Mirrored
 
-function E.ModelInfo(ent)
+function E.ModelInfo(ent, checkpoint)
 	local mdl = ent:GetModel()
 	if not mdl then return nil end
+	if not checkpoint and G.U and G.U.FinishMaterials then G.U.FinishMaterials(mdl) end
 	local mi = E.modelInfo[mdl]
 	-- (1.26.8) a model asked before its materials were loaded (no materials yet) is worked out again a little later: it
 	-- was kept as "no blood on this model" for the rest of the game
 	if mi and (mi.ok or not mi.retryAt or RealTime() < mi.retryAt) then return mi end
 	mi = { subs = {}, ok = false }
-	E.modelInfo[mdl] = mi
 	local mats = ent:GetMaterials() or {}
 	local areaByName, uvByName, windByName = {}, {}, {}
 	local meshes
@@ -90,7 +99,13 @@ function E.ModelInfo(ent)
 				local nTri = math.floor(#tris / 3)
 				local step = nTri > 4000 and math.max(globalStep, math.floor(nTri / 3000)) or globalStep
 				local inc = step * 3
+				local nextCheck=1+inc*160
 				for i = 1, #tris - 2, inc do
+					if checkpoint and i>=nextCheck then
+						nextCheck=i+inc*160
+						checkpoint()
+						if E.modelInfo[mdl] and E.modelInfo[mdl].ok then return E.modelInfo[mdl] end
+					end
 					local a, b, c = tris[i], tris[i + 1], tris[i + 2]
 					if a and b and c and a.pos and b.pos and c.pos then
 						area = area + triArea(a.pos, b.pos, c.pos) * step
@@ -145,6 +160,8 @@ function E.ModelInfo(ent)
 		table.remove(mi.subs, drop or #mi.subs)
 	end
 	mi.ok = #mi.subs > 0
+	if checkpoint and (not IsValid(ent) or ent:GetModel()~=mdl or #mats==0) then return end
+	E.modelInfo[mdl] = mi
 	if not mi.ok and #mats == 0 then mi.retryAt = RealTime() + 3 end
 	return mi
 end
@@ -152,6 +169,7 @@ end
 local function SlotSizes() return G.Budget.BodySizes() end
 
 local function NewSlot(size)
+	GPU.ClearMesh(size)
 	E.slotCount = E.slotCount + 1
 	G.Budget.Count("body", size)
 	local id = E.slotCount
@@ -186,7 +204,17 @@ local function NewSlot(size)
 	return s
 end
 
-local function Clear(rt) render.PushRenderTarget(rt) render.Clear(0, 0, 0, 0) render.PopRenderTarget() end
+
+
+local function ResetSlot(s)
+	if GPU.isDX11 then
+		s.reset=s.reset or {s.st[1],s.ac[1],s.aux[1],s.st[2],s.ac[2],s.aux[2],s.pos[1],s.pos[2],s.pos[3],s.force}
+		GPU.ClearBuffers(s.reset)
+	else
+		s.firstReset=s.firstReset or {s.st[1],s.ac[1],s.aux[1],s.st[2],s.pos[1],s.pos[2],s.pos[3],s.force}
+		GPU.ClearBuffers(s.firstReset)
+	end
+end
 
 local function TakeSlot(size)
 	E.pool[size] = E.pool[size] or {}
@@ -199,9 +227,8 @@ local function TakeSlot(size)
 		s = NewSlot(size)
 		if G.Budget.NoteCreated then G.Budget.NoteCreated((SysTime() - t0) * 1000) end
 	end
-	for k = 1, 2 do Clear(s.st[k]) Clear(s.ac[k]) Clear(s.aux[k]) end
-	for k = 1, 3 do Clear(s.pos[k]) end
-	Clear(s.force)
+	if not s.clean then ResetSlot(s) end
+	s.clean=nil
 	return s
 end
 
@@ -216,7 +243,10 @@ function E.WarmSlot(big, small)
 	for _, t in ipairs({ { sz, big }, { ssz, small } }) do
 		local size, want = t[1], t[2]
 		if (G.Budget.made.body[size] or 0) < want and G.Budget.MayCreateBody(size) then
-			FreeSlot(NewSlot(size))
+			local spare=NewSlot(size)
+			ResetSlot(spare)
+			spare.clean=true
+			FreeSlot(spare)
 			return true
 		end
 	end
@@ -230,9 +260,12 @@ function E.KeepReserve(big, small)
 	for _, t in ipairs({ { sz, big }, { ssz, small } }) do
 		local size, want = t[1], t[2]
 		local free = E.pool[size] and #E.pool[size] or 0
-		if free < want and G.Budget.MayCreateBody(size) then
+		if free < want and G.Budget.MayCreateBody(size) and G.Budget.Allocated()+size*size*G.Budget.BODY_BYTES/1048576<=G.Budget.Caps().budgetMB then
 			local t0 = SysTime()
-			FreeSlot(NewSlot(size))
+			local spare=NewSlot(size)
+			ResetSlot(spare)
+			spare.clean=true
+			FreeSlot(spare)
 			if G.Budget.NoteCreated then G.Budget.NoteCreated((SysTime() - t0) * 1000) end
 			return true
 		end
@@ -275,20 +308,28 @@ local function Shared()
 	end
 end
 
-E.staticMats = E.staticMats or {}
 local function StaticMat(sub)
-	local key = sub.path .. "|" .. (sub.hand or 0)
-	local m = E.staticMats[key]
-	if not m then
-		m = GPU.Mat("bst_" .. util.CRC(key), "model_vs30", "bodystatic_ps30", GPU.Merge(GPU.ModelFlags, {
-			["$basetexture"] = "vgui/white", ["$texture1"] = "_rt_FullFrameFB", ["$linearread_texture1"] = 1,
+	local a = sub.aft
+	local mat = a.bodyMat
+	if not mat then
+		mat = GPU.Mat("bpool_" .. util.CRC(a.rt:GetName()), "model_vs30", "bodystatic_ps30", GPU.Merge(GPU.ModelFlags, {
+			["$basetexture"] = a.rt:GetName(), ["$texture1"] = "_rt_FullFrameFB", ["$linearread_texture1"] = 1,
 			["$texture2"] = sub.albedo and sub.albedo:GetName() or "vgui/white", ["$linearread_texture2"] = 1,
 			["$texture3"] = sub.bump and sub.bump:GetName() or "vgui/white",
 			["$texture5"] = "ghm_physblood/probe_default", ["$linearread_texture5"] = 1,
 			["$cull"] = 1, ["$depthtest"] = 1, ["$linearwrite"] = 1 }), true)
-		E.staticMats[key] = m
+		a.bodyMat, a.bodyAlbedo, a.bodyBump = mat, sub.albedo, sub.bump
+	else
+		if a.bodyAlbedo ~= sub.albedo then
+			mat:SetTexture("$texture2",sub.albedo or "vgui/white")
+			a.bodyAlbedo = sub.albedo
+		end
+		if a.bodyBump ~= sub.bump then
+			mat:SetTexture("$texture3",sub.bump or "vgui/white")
+			a.bodyBump = sub.bump
+		end
 	end
-	return m
+	return mat
 end
 
 local Pressed
@@ -393,7 +434,7 @@ function E.Get(ent, create)
 	end
 	Shared()
 	local big, small = SlotSizes()
-	d = { ent = ent, model = ent:GetModel(), subs = {}, touched = CurTime(), wetUntil = 0, created = CurTime(),
+	d = { ent = ent, npcFlow = G.IsFlowNPC(ent), model = ent:GetModel(), subs = {}, touched = CurTime(), wetUntil = 0, created = CurTime(),
 		oxy = 0.75, btype = G.BloodTypeOf(ent) or 0, typeSet = G.BloodTypeOf(ent) ~= nil, simAcc = 0, forceAcc = 1, hist = {}, ring = 1, histN = 0,
 		impacts = {}, entIndex = ent:EntIndex() }
 	local propKind
@@ -489,6 +530,7 @@ function E.MakeProxy(d, ent)
 	d.proxy = ClientsideModel(ent:GetModel(), RENDERGROUP_OPAQUE)
 	if not IsValid(d.proxy) then return false end
 	d.proxy:SetNoDraw(true)
+			d.proxy:DrawShadow(false)
 	d.proxy.ghmpbProxy = true
 	E.AttachProxy(d, ent)
 	d.forceValid = false
@@ -643,6 +685,10 @@ function E.Transfer(from, to, living)
 	E.domains[from] = nil
 	d.ent = to
 	d.entIndex = to:EntIndex()
+	if d.npcFlow then
+		to.ghmpbNPCFlow = true
+		d.hist, d.histN = {}, 0
+	end
 	d.orphan = nil
 	d.forceValid = false
 	E.domains[to] = d
@@ -666,6 +712,7 @@ local function CloneNow(from, to)
 	d.dust = src.dust and table.Copy(src.dust) or nil
 	d.wet = src.wet and table.Copy(src.wet) or nil
 	d.wetF = src.wetF and table.Copy(src.wetF) or nil
+	d.wetOxy = src.wetOxy and table.Copy(src.wetOxy) or nil
 	d.wetUntil = math.max(d.wetUntil, src.wetUntil or 0)
 	d.bakedAt = src.bakedAt
 	d.dryBase, d.dryAt, d.dryAge = src.dryBase, src.dryAt, src.dryAge
@@ -728,7 +775,7 @@ function E.Impact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 						im.radius = ((im.radius or 0) ^ 3 + (radiusU or 0) ^ 3) ^ (1 / 3)
 					end
 					d.touched = CurTime()
-					if G.Smear then G.Smear.AddWet(d, ent, im.bone, pos, volume, im.alt) end
+					if G.Smear then G.Smear.AddWet(d, ent, im.bone, pos, volume, im.alt, extra and extra.oxy) end
 					if G.Props and G.Props.OnImpact then G.Props.OnImpact(ent, pos, normal, volume, kind, bt, extra and extra.props) end
 					G.Prof.Count("body impacts merged")
 					return true
@@ -738,7 +785,7 @@ function E.Impact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 	end
 	if not bone and pos then bone = G.U.NearestBone(ent, pos) end
 	local alt = BodyAlt(d, extra and extra.btype)
-	if G.Smear then G.Smear.AddWet(d, ent, bone, pos, volume, alt) end
+	if G.Smear then G.Smear.AddWet(d, ent, bone, pos, volume, alt, extra and extra.oxy) end
 	if G.Props and G.Props.OnImpact then G.Props.OnImpact(ent, pos, normal, volume, kind, extra and extra.btype, extra and extra.props) end
 	local pos0 = pos
 	pos, normal, bone = G.U.SnapToMesh(ent, pos, normal, bone)
@@ -812,15 +859,58 @@ end
 E.DrawProxySub, E.MatCount = DrawProxySub, MatCount
 function E.NoDraw() Shared() return noDraw end
 
+-- Limit the paint that actually reaches a character's texture, after
+-- nearby impacts have merged. World liquid and carried volume stay intact.
+G.CompactStains=true
+local function NarrowNPC(d)
+	return (d.npcFlow or d.ent.ghmpbNPCFlow) and G.cv.npcflow:GetBool() and not G.cv.classicstains:GetBool()
+end
+local function CompactStamps(d,all)
+    if G.cv.classicstains:GetBool() then return end
+    local s=G.cv.stainsize:GetFloat()
+    if s>=.999 then return end
+    local e=d.ent
+    if not IsValid(e) or not (e:IsRagdoll() or e:IsNPC() or e:IsPlayer() or e:IsNextBot() or e:GetClass()=="class C_ClientRagdoll") then return end
+    local scale=math.Clamp(e:GetModelScale() or 1,.15,8)
+    local reduction=1-s
+    local narrow=NarrowNPC(d)
+    for i=1,#all do
+        local im=all[i]
+        local r,v,k=im.radius or 0,im.volume or 0,im.kind
+        if r>0 and v>0 and (k==1 or k==0 or k==2) then
+            local span=r/scale
+            local large=math.Clamp((span-.5)/1.8,0,1)
+            local a=1-reduction*large
+            if k==1 then
+                -- Large contact stamps cover several body parts at once.
+                -- Compress both their diameter and their liquid depth.
+                a=1/(1+reduction*math.max(span-.7,0)*.60)
+                local feed=math.Clamp((v-8)/28,0,1)
+                v=v*(1-reduction*feed*(1.15-.35*large))
+                local cap=530*scale^2
+                if v>cap then v=cap+(v-cap)/(1+(v-cap)/cap*reduction*4) end
+            end
+            if narrow then
+                local small=math.Clamp(1-.84*reduction,.48,1)
+                a=math.min(a,small/(1+math.max(span-.55,0)*reduction*1.35))
+            end
+            im.radius=r*a
+            im.volume=k==1 and v or v*a*a
+        end
+    end
+end
 local function StampPass(d)
 	local all = d.impacts
 	if #all == 0 then return end
-	d.impacts = {}
+	CompactStamps(d,all)
+	local directed=NarrowNPC(d)
+	d.impacts=d.impactSpare or {}
+	d.impactSpare=nil
 	PrepProxy(d)
 	local origin = Origin(d.ent)
-	local list, elist = {}, nil
-	local ox, oy, oz = origin.x, origin.y, origin.z
-	for _, im in ipairs(all) do
+	local list,elist = all,nil
+	local ox, oy, oz = origin:Unpack()
+	for index, im in ipairs(all) do
 		if im.bone and im.lpos and G.U.BoneToWorld then
 			local wp, wn = ImpactToWorld(d, im)
 			if wp then
@@ -830,22 +920,41 @@ local function StampPass(d)
 		end
 		local w = im.wpos
 		im.px, im.py, im.pz = w.x - ox, w.y - oy, w.z - oz
-		if im.kind == 4 and (im.spin or 0) >= 10 then elist = elist or {} elist[#elist + 1] = im else list[#list + 1] = im end
+		if im.kind == 4 and (im.spin or 0) >= 10 then
+			if not elist then
+				list,elist=d.stamps or {},d.elements or {}
+				d.stamps,d.elements=nil,nil
+				for i=1,index-1 do list[i]=all[i] end
+			end
+			elist[#elist+1]=im
+		elseif elist then list[#list+1]=im end
 	end
+	local split,element=list,elist
 	local mat = stampMat
 	if #list == 0 and elist then list, elist, mat = elist, nil, elemMat end
 	local first = 1
 	while first <= #list do
 		local n = math.min(GPU.IMPACT_COLS, #list - first + 1)
 		GPU.UploadImpacts(list, first, n)
-		GPU.SetC(mat, 0, n, origin.x, origin.y, origin.z)
+		GPU.SetC(mat, 0, n, ox,oy,oz)
 		GPU.SetC(mat, 1, 1 / GPU.IMPACT_COLS, 1 / 4, CurTime(), 1)
-		for _, sub in ipairs(d.subs) do
+		local size
+        for _, sub in ipairs(d.subs) do
 			if sub.slot then
 				GPU.SetC(mat, 2, 3.5, 0.05, 0, sub.hand or 0)
-				GPU.SetC(mat, 3, sub.surf.rough or 0.35, sub.surf.fabric or 0, 1 / sub.size, 1)
-				mat:SetTexture("$texture1", sub.slot.st[3 - sub.cur])
-				render.PushRenderTarget(sub.slot.st[sub.cur])
+				GPU.SetC(mat, 3, sub.surf.rough or 0.35, sub.surf.fabric or 0, 1 / sub.size, directed and 2 or 1)
+				local prior=sub.slot.st[3-sub.cur]
+				if GPU.texCache[mat]~=prior then
+					mat:SetTexture("$texture1",prior)
+					GPU.texCache[mat]=prior
+				end
+				if size and size==sub.size and render.SetRenderTarget and not GPU.isDX11 then
+                    render.SetRenderTarget(sub.slot.st[sub.cur])
+                else
+                    if size then render.PopRenderTarget() end
+                    render.PushRenderTarget(sub.slot.st[sub.cur])
+                    size=sub.size
+                end
 				render.SetRenderTargetEx(1, sub.slot.aux[sub.cur])
 				render.SetRenderTargetEx(2, sub.slot.ac[sub.cur])
 				GPU.Additive(true)
@@ -856,18 +965,31 @@ local function StampPass(d)
 				GPU.Additive(false)
 				render.SetRenderTargetEx(2, nil)
 				render.SetRenderTargetEx(1, nil)
-				render.PopRenderTarget()
+
 				sub.hasBlood = true
 				sub.acDirty = true
 				E.simStepSeq = (E.simStepSeq or 0) + 1
 			end
 		end
-		first = first + n
+		if size then render.PopRenderTarget() end
+        first = first + n
 		if first > #list and elist then list, elist, mat, first = elist, nil, elemMat, 1 end
+	end
+	for i=#all,1,-1 do all[i]=nil end
+	d.impactSpare=all
+	if element then
+		for i=#split,1,-1 do split[i]=nil end
+		for i=#element,1,-1 do element[i]=nil end
+		d.stamps,d.elements=split,element
 	end
 end
 
 local function ForcePass(d, now)
+	local first = d.hist[1]
+	if first and first.t==now and not d.hist[2] and d.forceValid and first.frame==FrameNumber() then
+		d.hist[2]=first
+		return
+	end
 	PrepProxy(d)
 	local h = d.hist
 	local ring = d.ring
@@ -877,18 +999,32 @@ local function ForcePass(d, now)
 	local dt1 = t1 and (now - t1.t) or 0.05
 	local dt2 = (t1 and t2) and (t1.t - t2.t) or 0.05
 	local level = (t1 and t2 and dt1 < 0.5 and dt2 < 0.5) and 2 or 0
-	for _, sub in ipairs(d.subs) do
+	local ox,oy,oz=origin:Unpack()
+	local ax,ay,az=(t1 and t1.o or origin):Unpack()
+	local bx,by,bz=(t2 and t2.o or origin):Unpack()
+	local motion=math.Clamp(G.cv.motion:GetFloat(),0,1)
+	local size
+    for _, sub in ipairs(d.subs) do
 		local s = sub.slot
 		if s then
 			local mat = s.forceMat[ring]
+			local same = t1 and t1==t2
+			if same or GPU.texCache[mat] then
+				local back = same and ((ring+1)%3+1) or (ring%3+1)
+				mat:SetTexture("$texture1",s.pos[back])
+				GPU.texCache[mat]=same or nil
+			end
 			GPU.SetC(mat, 0, 0, 0, g, dt1)
-			GPU.SetC(mat, 1, origin.x, origin.y, origin.z, dt2)
-			local o1 = t1 and t1.o or origin
-			local o2 = t2 and t2.o or origin
-			GPU.SetC(mat, 2, o1.x, o1.y, o1.z, level)
-			GPU.SetC(mat, 3, o2.x, o2.y, o2.z, math.Clamp(G.cv.motion:GetFloat(), 0, 1) + 4 * (sub.hand or 0))
-			render.PushRenderTarget(s.force)
-			render.Clear(0, 0, 0, 0)
+			GPU.SetC(mat, 1, ox,oy,oz,dt2)
+			GPU.SetC(mat, 2, ax,ay,az,level)
+			GPU.SetC(mat, 3, bx,by,bz,motion + 4 * (sub.hand or 0))
+			if size and size==sub.size and render.SetRenderTarget and not GPU.isDX11 then
+                render.SetRenderTarget(s.force)
+            else
+                if size then render.PopRenderTarget() end
+                render.PushRenderTarget(s.force)
+                size=sub.size
+            end
 			render.SetRenderTargetEx(1, s.pos[ring])
 			render.Clear(0, 0, 0, 0)
 			render.OverrideAlphaWriteEnable(true, true)
@@ -896,40 +1032,93 @@ local function ForcePass(d, now)
 			DrawProxySub(d, sub.index, mat)
 			render.OverrideAlphaWriteEnable(false)
 			render.SetRenderTargetEx(1, nil)
-			render.PopRenderTarget()
+
 			sub.lastPos = ring
 		end
 	end
-	table.insert(h, 1, { t = now, o = origin })
+	if size then render.PopRenderTarget() end
+    local record=h[2]
+    if not record or record==h[1] then record={} end
+    record.t,record.o,record.frame=now,origin,FrameNumber()
+    h[2],h[1]=h[1],record
 	h[3] = nil
 	d.ring = (ring % 3) + 1
 	d.forceValid = true
 end
 
+local pinRT, pinSession
+local function BodyPin()
+	if pinRT and pinSession == GPU.session then return pinRT end
+	pinRT = GPU.RT("bodypin", 512, 512)
+	local m = GPU.Mat("bodypin", "clip_vs30", "bodypin_ps30", { ["$tcsize0"] = 4 })
+	render.PushRenderTarget(pinRT)
+	render.SetMaterial(m)
+	GPU.FullQuad(512, 512)
+	render.PopRenderTarget()
+	pinSession = GPU.session
+	return pinRT
+end
+hook.Add("OnScreenSizeChanged", "ghmpb_bodypin", function() pinSession = nil end)
+
+function E.PreparePin()
+	BodyPin()
+end
+local baseFlow, skinFlow, clothFlow = {2,0,0,0}, {2,1,0,0}, {2,1,1,0}
+local function EndBodyPass(inView)
+    if inView then cam.End2D() end
+    render.SetRenderTargetEx(2,nil)
+    render.SetRenderTargetEx(1,nil)
+    render.PopRenderTarget()
+end
+
 local function SimPass(d, dt)
+    local batch=not GPU.isDX11 and render.SetRenderTarget
+    local viewSize
 	local tex = 0
+	local dynamic = NarrowNPC(d)
+	local level, sampled, pin
 	for _, sub in ipairs(d.subs) do
 		if sub.slot and sub.hasBlood then
 			local s = sub.slot
 			local src, dst = sub.cur, 3 - sub.cur
 			local mat = s.sim[src]
-			mat:SetTexture("$texture4", s.pos[sub.lastPos or 1])
-			local wz = G.Water and G.Water.EntityWaterZ(d.ent)
-			GPU.SimParams(mat, sub.surf, s.size, dt, 0, nil, nil, nil, { 2, 0, 0, 0 }, nil, wz and { wz - d.ent:GetPos().z } or nil, d.el)
-			render.PushRenderTarget(s.st[dst])
-			render.SetRenderTargetEx(1, s.ac[dst])
-			render.SetRenderTargetEx(2, s.aux[dst])
-			render.SetMaterial(mat)
-			GPU.FullQuad(s.size, s.size, { 0, 0, 0, 0 })
-			G.Prof.Count("body sim steps")
-			tex = tex + s.size * s.size
-			render.SetRenderTargetEx(2, nil)
-			render.SetRenderTargetEx(1, nil)
-			render.PopRenderTarget()
+			local prev = s.pos[sub.lastPos or 1]
+			if GPU.texCache[mat] ~= prev then
+				mat:SetTexture("$texture4", prev)
+				GPU.texCache[mat] = prev
+			end
+			pin = pin or BodyPin()
+			if s.pin ~= pin then
+				s.sim[1]:SetTexture("$texture5", pin)
+				s.sim[2]:SetTexture("$texture5", pin)
+				s.pin = pin
+			end
+			local flow = dynamic and (sub.kind == "cloth" and clothFlow or skinFlow) or baseFlow
+			if not sampled then
+				local wz = G.Water and G.Water.EntityWaterZ(d.ent)
+				level = wz and { wz - d.ent:GetPos().z } or nil
+				sampled = true
+			end
+			GPU.SimParams(mat, sub.surf, s.size, dt, 0, nil, nil, nil, flow, nil, level, d.el)
+            if viewSize and viewSize~=s.size then
+                EndBodyPass(true)
+                viewSize=nil
+            end
+            if viewSize then render.SetRenderTarget(s.st[dst])
+            else render.PushRenderTarget(s.st[dst]) end
+            render.SetRenderTargetEx(1,s.ac[dst])
+            render.SetRenderTargetEx(2,s.aux[dst])
+            render.SetMaterial(mat)
+            if batch and not viewSize then cam.Start2D() viewSize=s.size end
+            GPU.SimQuad(s.size,viewSize)
+            if not viewSize then EndBodyPass(false) end
+            G.Prof.Count("body sim steps")
+            tex=tex+s.size*s.size
 			sub.cur = dst
 			sub.acDirty = true
 		end
 	end
+	if viewSize then EndBodyPass(true) end
 	if tex > 0 then
 		E.simStepSeq = (E.simStepSeq or 0) + 1
 		G.Prof.Count("body texels stepped (M)", tex / 1e6)
@@ -1058,16 +1247,19 @@ E.readbackIndex = E.readbackIndex or {}
 function E.Reduce(tiles)
 	for ent, d in pairs(E.domains) do
 		if IsValid(ent) and CurTime() < d.wetUntil and d.forceValid then
-			local mn, mx = ent:GetRenderBounds()
+			local bmin,bsize,origin
+            for _, sub in ipairs(d.subs) do
+                if sub.slot and sub.hasBlood and sub.acDirty and #tiles < 240 then
+                    if not bmin then
+                    local mn, mx = ent:GetRenderBounds()
 			local scale = ent:GetModelScale() or 1
 			mn = mn * scale - Vector(24, 24, 24) mx = mx * scale + Vector(24, 24, 24)
 			local r = math.max(mx:Length(), mn:Length())
-			local bmin = Vector(-r, -r, -r)
-			local bsize = Vector(2 * r, 2 * r, 2 * r)
-			local origin = d.hist[1] and d.hist[1].o or ent:GetPos()
-			for _, sub in ipairs(d.subs) do
-				if sub.slot and sub.hasBlood and sub.acDirty and #tiles < 240 then
-					sub.acDirty = false
+			bmin = Vector(-r, -r, -r)
+			bsize = Vector(2 * r, 2 * r, 2 * r)
+			origin = d.hist[1] and d.hist[1].o or ent:GetPos()
+			end
+                    sub.acDirty = false
 					local s = sub.slot
 					local mat = s.reduce[sub.cur]
 					mat:SetTexture("$texture2", s.pos[sub.lastPos or 1])
@@ -1078,8 +1270,7 @@ function E.Reduce(tiles)
 					local index = #tiles
 					local x0, y0 = GPU.TileOrigin(index)
 					render.SetMaterial(mat)
-					GPU.Quads(GPU.READBACK, GPU.READBACK, { { x0, y0, x0 + GPU.TILE, y0 + GPU.TILE,
-						function(ci) local c = ({ { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } })[ci] return { c[1], c[2], 0, 0 } end } })
+					GPU.ReduceTile(#tiles,x0,y0)
 					tiles[#tiles + 1] = { kind = "entity", ent = ent, d = d, sub = sub, x0 = x0, y0 = y0, origin = origin,
 						bmin = bmin, bsize = bsize, volNorm = 2500 }
 				end
@@ -1091,8 +1282,15 @@ end
 -- (1.26.10) your first-person hands and weapon have blood of their own (cl_screen.lua); they are drawn in the view model pass
 -- (E.DrawViewModel), never with the world
 local function IsViewModel(ent)
-	local c = ent:GetClass()
-	return c == "viewmodel" or c == "gmod_hands"
+	-- A cosmetic child can have an arbitrary class. Keep the whole first-person
+	-- hierarchy out of the world pass, even if its owner changes this frame.
+	for i=1,6 do
+		if not IsValid(ent) then break end
+		local c=ent:GetClass()
+		if c=="viewmodel" or c=="predicted_viewmodel" or c=="gmod_hands" then return true end
+		ent=ent:GetParent()
+	end
+	return false
 end
 E.IsViewModel = IsViewModel
 local function Visible(ent, eye)
@@ -1141,7 +1339,44 @@ function E.HasVisibleLive()
 	return false
 end
 
-function E.DrawStatic()
+local function ProxyLayers(d,ent,live)
+	local fl = GHMFL
+	local fb = fl and fl.Bodies and fl.Bodies[ent]
+	local def
+	if fb and fb.deformActive and fb.deform and fb.deform.subs and fl.NextGen and fl.NextGen.WillDrawDeformPhysBlood
+		and fl.NextGen.WillDrawDeformPhysBlood(fb,ent) then def=fb.deform.subs end
+	if def and fl.NextGen.linkedPass and render.GetRenderTarget()==nil then
+        local stamp=FrameNumber()
+        local key=live and "lvOKFrame" or "stOKFrame"
+        local skip=live and d.liveMask or d.staticMask
+        if not skip then
+            skip={}
+            if live then d.liveMask=skip else d.staticMask=skip end
+        end
+        local any=false
+        for _,sub in ipairs(d.subs) do
+            skip[sub]=sub[key]==stamp and def[sub.index]~=nil
+            if not skip[sub] and ((live and sub.slot and sub.hasBlood) or (not live and sub.aft)) then any=true end
+        end
+        return any,skip
+    end
+    for _,sub in ipairs(d.subs) do
+        if ((live and sub.slot and sub.hasBlood) or (not live and sub.aft)) and not (def and def[sub.index]) then
+            return true,def
+        end
+    end
+    return false
+end
+
+E.filteredDraw=true
+local function CaptureIfDirty(view)
+    if type(view)=="table" and view.needColor then
+        render.UpdateScreenEffectTexture()
+        view.needColor=false
+        if G.Render then G.Render.copyFrame=FrameNumber() end
+    end
+end
+function E.DrawStatic(view,selection)
 	if not G.cv.enable:GetBool() then return 0 end
 	local sw, sh = G.ViewSize()
 	local now = CurTime()
@@ -1151,13 +1386,17 @@ function E.DrawStatic()
 	local gloss = G.cv.gloss:GetFloat()
 	local dry = G.DryTime()
 	local drawn = 0
-	for ent, d in pairs(E.domains) do
-		if IsValid(d.proxy) and Visible(ent, eye) and HasAft(d) then
-			if NeedsAttach(d, ent) then E.AttachProxy(d, ent) end
+	for ent, d in pairs(selection or E.domains) do
+		local any, defSubs
+		if IsValid(d.proxy) and Visible(ent,eye) then any, defSubs=ProxyLayers(d,ent,false) end
+		if any then
+			CaptureIfDirty(view)
+            if NeedsAttach(d, ent) then E.AttachProxy(d, ent) end
 			PrepProxy(d)
 			Shared()
-			local light = G.Light.Get(ent, ent:WorldSpaceCenter())
-			local probe = G.Probes and G.Probes.TexAt(ent:WorldSpaceCenter())
+			local center=ent:WorldSpaceCenter()
+			local light = G.Light.Get(ent,center)
+			local probe = G.Probes and G.Probes.TexAt(center)
 			local n = MatCount(d, ent)
 			local dAge = d.bakedAt and G.DryAge(d, G.DryMult("skin")) or 0
 			local lw = GPU.LayerWord(1, dAge)
@@ -1166,21 +1405,13 @@ function E.DrawStatic()
 			local dAbs = G.AbsorbAged(d.btype or 0, dF)
 			local dShine = G.ShineAged(dF, dAge)
 			local dGloss = math.min(gloss, 1) + (gloss - math.min(gloss, 1)) * dShine
-			local defSubs = nil
-			if GHMFL and GHMFL.Bodies and GHMFL.NextGen and GHMFL.NextGen.WillDrawDeformPhysBlood then
-				local fb = GHMFL.Bodies[ent]
-				if fb and fb.deformActive and fb.deform and fb.deform.subs and GHMFL.NextGen.WillDrawDeformPhysBlood(fb, ent) then
-					defSubs = fb.deform.subs
-				end
-			end
 			for pass = 1, Passes(d) do
 				local drew = false
-				for i = 0, math.max(n, 1) - 1 do render.MaterialOverrideByIndex(i, noDraw) end
 				for _, sub in ipairs(d.subs) do
-					if sub.aft and InPass(sub, pass) and not (defSubs and defSubs[sub.index]) then
+					if sub.aft and InPass(sub, pass) and not (defSubs and (defSubs[sub] or defSubs[sub.index])) then
+						if not drew then for i = 0, math.max(n, 1) - 1 do render.MaterialOverrideByIndex(i, noDraw) end end
 						local mat = StaticMat(sub)
-						mat:SetTexture("$basetexture", sub.aft.rt)
-						GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / sub.size, now)
+						GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(sub.size), now)
 						GPU.SetC(mat, 1, d.oxy, E.LookPair(d), GPU.PackZW(normalDepth, sub.surf.fabric or 0, d.btype or 0))
 						G.Light.Apply(mat, light, sub.surf.rough, (sub.bump and 1 or 0) + 4 * (sub.hand or 0), lw, d.el and G.Elem and G.Elem.Word(d.el, true) or 0, dShine)
 						G.Light.ApplySH4(mat, light, dAbs * 0.55, 1, dGloss, Smooth() + 4 * G.cv.dbgview:GetInt())
@@ -1189,15 +1420,14 @@ function E.DrawStatic()
 						drew = true
 					end
 				end
-				if drew then d.proxy:DrawModel() drawn = drawn + 1 end
-				render.MaterialOverrideByIndex()
+				if drew then d.proxy:DrawModel() drawn = drawn + 1 render.MaterialOverrideByIndex() end
 			end
 		end
 	end
 	return drawn
 end
 
-function E.DrawOverlays()
+function E.DrawOverlays(view,selection)
 	if not G.cv.enable:GetBool() then return end
 	local sw, sh = G.ViewSize()
 	local now = CurTime()
@@ -1207,31 +1437,25 @@ function E.DrawOverlays()
 	local gloss = G.cv.gloss:GetFloat()
 	local dv = G.cv.dbgview:GetInt()
 	local mode = ((G.cv.debug:GetInt() == 3 and 1 or (dv >= 2 and dv or 0)) * 4) + Smooth()
-	for ent, d in pairs(E.domains) do
+	for ent, d in pairs(selection or E.domains) do
 		if IsValid(d.proxy) and Visible(ent, eye) then
-			local any = false
-			for _, sub in ipairs(d.subs) do if sub.slot and sub.hasBlood then any = true break end end
+			local any,defSubs=ProxyLayers(d,ent,true)
 			if any then
-				if NeedsAttach(d, ent) then E.AttachProxy(d, ent) end
+				CaptureIfDirty(view)
+            if NeedsAttach(d, ent) then E.AttachProxy(d, ent) end
 				PrepProxy(d)
 				Shared()
-				local light = G.Light.Get(ent, ent:WorldSpaceCenter())
-				local probe = G.Probes and G.Probes.TexAt(ent:WorldSpaceCenter())
+				local center=ent:WorldSpaceCenter()
+				local light = G.Light.Get(ent,center)
+				local probe = G.Probes and G.Probes.TexAt(center)
 				local n = MatCount(d, ent)
-				local defSubs = nil
-				if GHMFL and GHMFL.Bodies and GHMFL.NextGen and GHMFL.NextGen.WillDrawDeformPhysBlood then
-					local fb = GHMFL.Bodies[ent]
-					if fb and fb.deformActive and fb.deform and fb.deform.subs and GHMFL.NextGen.WillDrawDeformPhysBlood(fb, ent) then
-						defSubs = fb.deform.subs
-					end
-				end
 				for pass = 1, Passes(d) do
 					local drew = false
-					for i = 0, math.max(n, 1) - 1 do render.MaterialOverrideByIndex(i, noDraw) end
 					for _, sub in ipairs(d.subs) do
-						if sub.slot and sub.hasBlood and InPass(sub, pass) and not (defSubs and defSubs[sub.index]) then
+						if sub.slot and sub.hasBlood and InPass(sub, pass) and not (defSubs and (defSubs[sub] or defSubs[sub.index])) then
+							if not drew then for i = 0, math.max(n, 1) - 1 do render.MaterialOverrideByIndex(i, noDraw) end end
 							local mat = sub.slot.overlay[sub.cur]
-							GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / sub.size, now)
+							GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(sub.size), now)
 							GPU.SetC(mat, 1, d.oxy, E.LookPair(d), GPU.PackZW(normalDepth, sub.surf.fabric or 0, d.btype or 0))
 							G.Light.Apply(mat, light, sub.surf.rough, (sub.bump and 1 or 0) + 4 * (sub.hand or 0), 0.999, d.el and G.Elem and G.Elem.Word(d.el, true) or 0)
 							G.Light.ApplySH4(mat, light, ((d.btype or 0) == 0 and absorb or G.BloodAbsorbFor(d.btype)) * 0.55, 1, gloss, mode)
@@ -1243,8 +1467,8 @@ function E.DrawOverlays()
 					if drew then
 						d.proxy:DrawModel()
 						G.Prof.Count("body overlay draws")
+						render.MaterialOverrideByIndex()
 					end
-					render.MaterialOverrideByIndex()
 				end
 			end
 		end
@@ -1326,9 +1550,8 @@ function E.DrawViewModel(ent)
 			for _, sub in ipairs(d.subs) do
 				if sub.aft and InPass(sub, pass) then
 					local mat = StaticMat(sub)
-					mat:SetTexture("$basetexture", sub.aft.rt)
 					if restore[mat] == nil then restore[mat] = WithFrame(mat, fbTex) or false end
-					GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / sub.size, now)
+					GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(sub.size), now)
 					GPU.SetC(mat, 1, d.oxy, E.LookPair(d), GPU.PackZW(normalDepth, sub.surf.fabric or 0, d.btype or 0))
 					G.Light.Apply(mat, light, sub.surf.rough, (sub.bump and 1 or 0) + 4 * (sub.hand or 0), lw, d.el and G.Elem and G.Elem.Word(d.el, true) or 0, dShine)
 					G.Light.ApplySH4(mat, light, dAbs, 1, dGloss, Smooth() + 4 * G.cv.dbgview:GetInt())
@@ -1351,7 +1574,7 @@ function E.DrawViewModel(ent)
 				if sub.slot and sub.hasBlood and InPass(sub, pass) then
 					local mat = sub.slot.overlay[sub.cur]
 					if restore[mat] == nil then restore[mat] = WithFrame(mat, fbTex) or false end
-					GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / sub.size, now)
+					GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(sub.size), now)
 					GPU.SetC(mat, 1, d.oxy, E.LookPair(d), GPU.PackZW(normalDepth, sub.surf.fabric or 0, d.btype or 0))
 					G.Light.Apply(mat, light, sub.surf.rough, (sub.bump and 1 or 0) + 4 * (sub.hand or 0), 0.999, d.el and G.Elem and G.Elem.Word(d.el, true) or 0)
 					G.Light.ApplySH4(mat, light, (d.btype or 0) == 0 and absorb or G.BloodAbsorbFor(d.btype), 1, gloss, mode)

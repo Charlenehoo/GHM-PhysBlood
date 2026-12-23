@@ -27,7 +27,9 @@ function L.ShadersPresent()
 	end
 	return true
 end
+local RX = G.Remix
 function L.Decide()
+    if RX.Wanted() then return true end
 	if not L.ShadersPresent() then return true end
 	if L.forcedFallback then return true end
 	local m = G.cv.rendermode and G.cv.rendermode:GetInt() or 0
@@ -41,14 +43,18 @@ function L.ForceFallback(reason)
 	if G.Hist and G.Hist.RequestResync then G.Hist.RequestResync() end
 	MsgC(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Custom shaders inactive (" .. tostring(reason or "not detected") .. ") -> switched to built-in Non-Shader (Lite) mode.\n")
 end
+L.remix = RX.Wanted()
 L.on = L.Decide()
-if L.on and not L.announced then
+if L.remix then
+    MsgN("[GHMPB] RTX Remix compatibility active")
+elseif L.on and not L.announced then
 	L.announced = true
 	MsgN("[GHMPB] lite renderer (" .. (L.ShadersPresent() and "chosen in the settings" or "the shader files are not installed") .. ")")
 end
 
 local matMod, matShine, matDrop
 local function Mats()
+    if L.remix then return RX.Get("stains"),nil,RX.Get("drop") end
 	if not matMod then
 		matMod = Material("ghm_physblood/lite/stain_mod")
 		matShine = Material("ghm_physblood/lite/stain_shine")
@@ -63,8 +69,15 @@ local function Mats()
 end
 
 local function G22(c) return c <= 0 and 0 or c ^ (1 / 2.2) end
+local function FilmColour(r, g, b)
+	local mix = G.GPU.HDRMix()
+	if mix == 0 then return r, g, b end
+	local y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+	return r + (y-r)*mix, g + (y-g)*mix, b + (y-b)*mix
+end
 function L.WetTint(btype, oxy, h)
 	local r, g, b = U.BloodTrans(btype or 0, oxy or 0.75, math.Clamp(h, 0.01, 4))
+	r, g, b = FilmColour(r, g, b)
 	return math.min(G22(math.max(r, 0.02)), 1) * 127.5, math.min(G22(math.max(g, 0.004)), 1) * 127.5, math.min(G22(math.max(b, 0.003)), 1) * 127.5
 end
 local function LinSrgb255(c) c = math.Clamp(c, 0, 1) return (c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055) * 255 end
@@ -87,7 +100,8 @@ function L.Diffuse(btype, oxy, h, E)
 	-- (1.26.6) how opaque the film is: its red transmission, or half its green one for very bright blood
 	local k = math.max(1 - G22(math.Clamp(tr, 0, 1)), 0.5 * (1 - G22(math.Clamp(tg or 0, 0, 1))))
 	local r, g, b = U.BloodDense(btype or 0, oxy or 0.75, 105)
-	return LinSrgb255(SrgbLin255(r) * E.x) * k, LinSrgb255(SrgbLin255(g) * E.y) * k, LinSrgb255(SrgbLin255(b) * E.z) * k
+	r, g, b = FilmColour(SrgbLin255(r) * E.x, SrgbLin255(g) * E.y, SrgbLin255(b) * E.z)
+	return LinSrgb255(r) * k, LinSrgb255(g) * k, LinSrgb255(b) * k
 end
 
 local KD = { 1.9, 11.5, 15.0 }
@@ -109,6 +123,7 @@ function L.DryTint(btype, h)
 	local r = math.max(exp(-KD[1] * t[1] * he), 0.07) ^ (1 / k)
 	local g = math.max(exp(-KD[2] * t[2] * he), 0.012) ^ (1 / k)
 	local b = math.max(exp(-KD[3] * t[3] * he), 0.008) ^ (1 / k)
+	r, g, b = FilmColour(r, g, b)
 	return G22(r) * 127.5, G22(g) * 127.5, G22(b) * 127.5
 end
 
@@ -220,14 +235,91 @@ local function ClipAxis(pos, n, ax, hlen)
 	return u0, u1
 end
 
-local function NewStain(pos, n, Uax, hu, hv, cell, flip, alpha, h, vol, btype, oxy, wetMul, noClip)
+local function impactRadius(r)
+    local extra=max(r-.48,0)
+    return .48+.83*extra/(1+.24*extra)
+end
+
+local function WallBreakup(s,pos,n,vel,radius,h,wetMul,tr,elongation)
+    local r=impactRadius(radius)
+    local seed=1+floor(abs(s.x*1847+s.y*6343+s.z*9277+s.ux*15643+s.uy*11051+s.uz*977+s.hu*1367))%2147483645
+    local function rand()
+        seed=(seed*48271)%2147483647
+        return seed/2147483647
+    end
+    local vn=vel:Dot(n)
+    local tilt=math.sqrt(max(0,vel:LengthSqr()-vn*vn))
+    local bias=math.Clamp(tilt/(abs(vn)+8),0,1.3)
+    local u=bias>.21 and Tangent(n,vel) or Vector(s.ux,s.uy,s.uz)
+    local v=n:Cross(u)
+    local stretch=1+.44*bias+.19*min(4,max(0,(elongation or 1)-1))
+    local reach=r*(2.6*stretch+.38)
+    local left,right,bottom,top=-1,1,-1,1
+    if reach>CLIP_MIN and ClipBudget(4) then
+        left,right=ClipAxis(pos,n,u,reach)
+        bottom,top=ClipAxis(pos,n,v,reach)
+    end
+    local parts={}
+    local function piece(cell,du,dv,ang,w,l,load)
+        local ca,sa=math.cos(ang),math.sin(ang)
+        local ax=u*ca+v*sa
+        local ay=n:Cross(ax)
+        local q=pos+u*(du*r)+v*(dv*r)
+        w,l=w*r,l*r
+        local a0,a1,b0,b1=-1,1,-1,1
+        if left> -1 or right<1 or bottom> -1 or top<1 then
+            local x,y=du*r,dv*r
+            if x<left*reach or x>right*reach or y<bottom*reach or y>top*reach then return end
+            local function trim(a,b,low,high)
+                local total=abs(a)+abs(b)
+                local lo,hi=min(1,-low/total),min(1,high/total)
+                if a>0 then a0=max(a0,-lo) a1=min(a1,hi)
+                elseif a<0 then a0=max(a0,-hi) a1=min(a1,lo) end
+                if b>0 then b0=max(b0,-lo) b1=min(b1,hi)
+                elseif b<0 then b0=max(b0,-hi) b1=min(b1,lo) end
+            end
+            trim(ca*w,-sa*l,left*reach-x,right*reach-x)
+            trim(sa*w,ca*l,bottom*reach-y,top*reach-y)
+            if a0>=a1 or b0>=b1 then return end
+        end
+        local part={x=q.x,y=q.y,z=q.z,nx=s.nx,ny=s.ny,nz=s.nz,ux=ax.x,uy=ax.y,uz=ax.z,
+            vx=ay.x,vy=ay.y,vz=ay.z,hu=w,hv=l,u0=a0,u1=a1,v0=b0,v1=b1,cell=cell,
+            flip=rand()<.5 and -1 or 1,btype=s.btype,oxy=s.oxy,t=s.t,wetUntil=s.wetUntil}
+        part.wallStamp=RX.WallStain(part,max(h or 0,.25)*load,wetMul,q,n,ax,tr)
+        if (part.wallStamp or 0)>(s.wallStamp or 0) then s.wallStamp=part.wallStamp end
+        parts[#parts+1]=part
+    end
+    local lean=(rand()-.5)*(.72-.40*bias)
+    piece(5,.14*stretch,0,lean,(.76+.18*rand())*stretch,.68+.23*rand(),1.24)
+    piece(4,.48*stretch,(rand()-.5)*.18,lean+.35-rand()*.7,(1.21+rand()*.38)*stretch,.31+.29*rand(),.82)
+    local side=rand()<.5 and 1 or -1
+    local count=radius>1.0 and 4 or 2
+    for i=1,count do
+        local angle=lean+side*(.35+rand()*(i>2 and 2.85 or 1.08))/(1+.42*bias)
+        local length=(.54+.53*rand())*(i==1 and 1.22 or 1)
+        local a=(.61+.45*rand())*length
+        piece(i%2==0 and 5 or 4,math.cos(angle)*a,math.sin(angle)*a,angle,length,.145+rand()*.22,.44)
+        side=-side
+    end
+    piece(13,.3*stretch,.1,lean+rand()*.52,2.25*stretch,1.93,.36)
+    if radius>1.15 then piece(13,-.31,-.08,lean+2.5+rand()*.95,1.7,1.57,.32) end
+    if #parts>0 then
+        s.fragments=parts
+        s.bound=reach*1.45
+        s.contact=r*.50
+        return true
+    end
+end
+
+
+local function NewStain(pos, n, Uax, hu, hv, cell, flip, alpha, h, vol, btype, oxy, wetMul, noClip, worldHit, motion, radius, elongation)
 	local now = CurTime()
 	local px, py, pz = pos:Unpack()
 	local nx, ny, nz = n:Unpack()
 	local ux, uy, uz = Uax:Unpack()
 	local vx, vy, vz = ny * uz - nz * uy, nz * ux - nx * uz, nx * uy - ny * ux   -- n x U
 	local u0, u1, v0, v1 = -1, 1, -1, 1
-	if not noClip and (hu > CLIP_MIN or hv > CLIP_MIN) and ClipBudget(4) then
+	if not motion and not noClip and (hu > CLIP_MIN or hv > CLIP_MIN) and ClipBudget(4) then
 		u0, u1 = ClipAxis(pos, n, Uax, hu)
 		v0, v1 = ClipAxis(pos, n, Vector(vx, vy, vz), hv)
 	end
@@ -239,9 +331,19 @@ local function NewStain(pos, n, Uax, hu, hv, cell, flip, alpha, h, vol, btype, o
 		cell = cell, flip = flip and -1 or 1, a = aEff,
 		h = hEff, vol = vol or 0, btype = btype or 0, oxy = oxy or 0.75, t = now }
 	s.wetUntil = now + DryTime() * (wetMul or 1) * math.Clamp(0.35 + hEff * 0.8, 0.35, 1.6)
-	s.wr, s.wg, s.wb = L.WetTint(s.btype, s.oxy, hEff)
-	s.dr, s.dg, s.db = L.DryTint(s.btype, hEff)
-	s.lr, s.lg, s.lb = L.Diffuse(s.btype, s.oxy, hEff, L.Light(pos, n))
+	if L.remix then
+        if nz>=-.35 and nz<.63 and (cell<=8 or cell>=13) then
+            if not motion or not WallBreakup(s,pos,n,motion,radius,h,wetMul,worldHit,elongation) then
+                s.wallStamp=RX.WallStain(s,h,wetMul,pos,n,Uax,worldHit)
+            end
+        end
+        s.wr,s.wg,s.wb=255,255,255
+        s.dr,s.dg,s.db=255,255,255
+    else
+        s.wr, s.wg, s.wb = L.WetTint(s.btype, s.oxy, hEff)
+        s.dr, s.dg, s.db = L.DryTint(s.btype, hEff)
+        s.lr, s.lg, s.lb = L.Diffuse(s.btype, s.oxy, hEff, L.Light(pos, n))
+    end
 	s.shine = math.Clamp(0.35 + hEff * 0.6, 0.35, 1)
 	local o = L.open
 	if #o.list == 0 then o.t0 = now end
@@ -258,7 +360,7 @@ L.NewStain = NewStain
 local CS = { -1, 1, 1, -1 }
 local CT = { -1, -1, 1, 1 }
 local function Corners(s, fn)
-	local off = 0.04
+	local off = L.remix and ((s.wallStamp or 0)>0 and .011 or (s.nz>.7 and .018 or .04)) or .04
 	local cx, cy, cz = s.x + s.nx * off, s.y + s.ny * off, s.z + s.nz * off
 	local ux, uy, uz = s.ux * s.hu, s.uy * s.hu, s.uz * s.hu
 	local fl = s.flip
@@ -281,8 +383,8 @@ local BATCH_N, BATCH_T = 128, 1.0
 L.BATCH_N = BATCH_N
 -- (1.26.8) a stain's four corners straight into the mesh being built (no closure, no tables)
 local evpos, evnrm = Vector(), Vector()
-local function Emit(s, r, g, b, a, withNormal)
-	local off = 0.04
+local function EmitQuad(s, r, g, b, a, withNormal, dry)
+	local off = L.remix and ((s.wallStamp or 0)>0 and .011 or (s.nz>.7 and .018 or .04)) or .04
 	local cx, cy, cz = s.x + s.nx * off, s.y + s.ny * off, s.z + s.nz * off
 	local ux, uy, uz = s.ux * s.hu, s.uy * s.hu, s.uz * s.hu
 	local fl = s.flip
@@ -290,7 +392,14 @@ local function Emit(s, r, g, b, a, withNormal)
 	local u0, u1 = s.u0 or -1, s.u1 or 1
 	local v0, v1 = s.v0 or -1, s.v1 or 1
 	local uv = CELL_UV[s.cell]
-	local mPos, mTC, mCol, mAdv = mesh.Position, mesh.TexCoord, mesh.Color, mesh.AdvanceVertex
+    local u0tex,v0tex,scale=uv[1],uv[2],.125
+    local smoothRun=L.remix and s.cell==7 and s.wallStamp and s.wallStamp>0
+    if smoothRun then vx,vy,vz=vx*.59,vy*.59,vz*.59 end
+    if L.remix then
+        local tile=RX.Type(s.btype)+(dry and 8 or 0)
+        u0tex,v0tex,scale=(tile%4+uv[1])*.25,(floor(tile/4)+uv[2])*.25,.03125
+    end
+    local mPos, mTC, mCol, mAdv = mesh.Position, mesh.TexCoord, mesh.Color, mesh.AdvanceVertex
 	if withNormal then evnrm:SetUnpacked(s.nx, s.ny, s.nz) end
 	for k = 1, 4 do
 		local ea = CS[k] < 0 and u0 or u1
@@ -299,22 +408,36 @@ local function Emit(s, r, g, b, a, withNormal)
 		evpos:SetUnpacked(cx + ux * ea + vx * bWorld, cy + uy * ea + vy * bWorld, cz + uz * ea + vz * bWorld)
 		mPos(evpos)
 		if withNormal then mesh.Normal(evnrm) end
-		mTC(0, uv[1] + (ea + 1) * 0.125, uv[2] + (1 - bUV) * 0.125)
+		mTC(0, u0tex + ((smoothRun and ea*.22 or ea)+1)*scale, v0tex + (1-bUV)*scale)
 		mCol(r, g, b, a)
 		mAdv()
 	end
+end
+local function Emit(s,r,g,b,a,withNormal,dry)
+    if not s.fragments then return EmitQuad(s,r,g,b,a,withNormal,dry) end
+    for i=1,#s.fragments do EmitQuad(s.fragments[i],r,g,b,a,withNormal,dry) end
+end
+local function quadCount(list)
+    local n=#list
+    if L.remix then
+        for i=1,#list do
+            local f=list[i].fragments
+            if f then n=n+#f-1 end
+        end
+    end
+    return n
 end
 L.Emit = Emit
 local function BuildMesh(mat, list, shinePass, dry)
 	local cnt = #list
 	if cnt == 0 then return nil end
 	local m = Mesh(mat)
-	mesh.Begin(m, MATERIAL_QUADS, cnt)
+	mesh.Begin(m, MATERIAL_QUADS, quadCount(list))
 	local ok, err = pcall(function()
 		for i = 1, cnt do
 			local s = list[i]
 			if shinePass then Emit(s, s.lr or 0, s.lg or 0, s.lb or 0, s.shine * s.a * 255, true)
-			elseif dry then Emit(s, s.dr, s.dg, s.db, s.a * 255, true)
+			elseif dry then Emit(s, s.dr, s.dg, s.db, s.a * 255, true,true)
 			else Emit(s, s.wr, s.wg, s.wb, s.a * 255, true) end
 		end
 	end)
@@ -331,7 +454,7 @@ local function Bounds(list)
 	local mn = Vector(math.huge, math.huge, math.huge)
 	local mx = Vector(-math.huge, -math.huge, -math.huge)
 	for _, s in ipairs(list) do
-		local r = max(s.hu, s.hv)
+		local r = s.bound or max(s.hu, s.hv)
 		mn.x, mn.y, mn.z = min(mn.x, s.x - r), min(mn.y, s.y - r), min(mn.z, s.z - r)
 		mx.x, mx.y, mx.z = max(mx.x, s.x + r), max(mx.y, s.y + r), max(mx.z, s.z + r)
 	end
@@ -339,6 +462,9 @@ local function Bounds(list)
 end
 
 local function DestroyBatch(bt)
+    local newest=0
+    for _,s in ipairs(bt.list) do newest=math.max(newest,s.wallStamp or 0) end
+    if newest>0 then RX.ForgetWalls(newest) end
 	if bt.mod then bt.mod:Destroy() bt.mod = nil end
 	if bt.shine then bt.shine:Destroy() bt.shine = nil end
 	for _, s in ipairs(bt.list) do HashRemove(s) end
@@ -355,7 +481,7 @@ local function Bake()
 	for _, s in ipairs(list) do dryAt = max(dryAt, s.wetUntil) end
 	local bt = { list = list, center = c, radius = r, dryAt = dryAt, wet = true, n = #list }
 	bt.mod = BuildMesh(mod, list, false, false)
-	bt.shine = BuildMesh(shine, list, true, false)
+	if not L.remix then bt.shine = BuildMesh(shine, list, true, false) end
 	L.batches[#L.batches + 1] = bt
 	local cap = G.cv.litemax and G.cv.litemax:GetInt() or 3000
 	local total = 0
@@ -458,7 +584,11 @@ local function PoolAt(pos, n, reach)
 	return best
 end
 
-local function PoolAdd(p, vol, btype, oxy)
+local function PoolAdd(p, vol, btype, oxy, source)
+    if L.remix and source then
+        local delta=source-p.pos
+        p.rxX,p.rxY=delta:Dot(p.U),delta:Dot(p.V)
+    end
 	local v0 = p.vol
 	p.vol = p.vol + vol
 	p.tv[btype or 0] = (p.tv[btype or 0] or 0) + vol
@@ -490,7 +620,7 @@ local function RemovePool(p)
 	DestroyPoolMesh(p)
 end
 
-local function NewPool(pos, n, vol, btype, oxy, r0)
+local function NewPool(pos, n, vol, btype, oxy, r0, surface, worldHit)
 	if #L.pools >= POOL_MAX then
 		local idx, oldest = nil, math.huge
 		for i, p in ipairs(L.pools) do if p.tAdd < oldest then idx, oldest = i, p.tAdd end end
@@ -521,7 +651,9 @@ local function NewPool(pos, n, vol, btype, oxy, r0)
 	local down = Vector(0, 0, -1) - n * (-n.z)
 	local sl = down:Length()
 	if sl > 0.03 then p.down, p.slope = down / sl, math.Clamp(sl * 2.5, 0, 1) end
-	PoolAdd(p, vol, btype, oxy)
+	p.rxSurface=surface
+    p.rxWorld=not worldHit or worldHit.HitWorld~=false
+    PoolAdd(p, vol, btype, oxy)
 	p.plane = PlaneKey(n, pos)
 	L.pools[#L.pools + 1] = p
 	L.stats.pools = L.stats.pools + 1
@@ -639,7 +771,7 @@ local function Join(big, small)
 			if big.lim[i] < far then big.lim[i] = math.huge end
 		end
 	end
-	PoolAdd(big, small.vol, small.btype, small.oxy)
+	PoolAdd(big, small.vol, small.btype, small.oxy,small.pos)
 	PoolStats(big)
 	RemovePool(small)
 	L.stats.merged = L.stats.merged + 1
@@ -743,7 +875,10 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 		return L.BodyImpact(tr.Entity, pos, normal, vel, radiusU, volume, ek, spin, stretch, residue, nil,
 			{ oxy = oxy, btype = btype, K = extra and extra.K, flags = extra and extra.flags, spines = extra and extra.spines })
 	end
-	if (kind == 3 or kind == 5 or kind == 7) and G.Surfaces and G.Surfaces.ClipStroke then
+	if kind == 5 and math.abs(spin or 1) ~= 3 and G.Surfaces and G.Surfaces.ClipPrint then
+		pos, vel, radiusU, volume = G.Surfaces.ClipPrint(pos, normal, vel, radiusU, volume, spin)
+		if not pos then return false end
+	elseif (kind == 3 or kind == 5 or kind == 7) and G.Surfaces and G.Surfaces.ClipStroke then
 		pos, vel, radiusU = G.Surfaces.ClipStroke(pos, normal, vel, radiusU)
 	end
 	kind = kind or 0
@@ -775,8 +910,12 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 		end
 		if volume < 1 then return true end
 	end
-	if (kind == 0 or kind == 1) and G.Runs and volume > 1 and nz <= 0.966 and nz >= -0.35 then
-		local taken = G.Runs.Feed(PseudoPatch(pos, n, sf, kindName, tr), pos, volume, radiusU, kind, tr, oxy, btype)
+	local wall=L.remix and nz>=-.35 and nz<.63 and (not tr or tr.HitWorld~=false)
+    local motion=wall and radiusU>=.49 and vel or nil
+    if (kind == 0 or kind == 1) and G.Runs and volume > 1 and nz <= 0.966 and nz >= -0.35 then
+		local patch=PseudoPatch(pos,n,sf,kindName,tr)
+        if motion then patch.rxContact=.31*impactRadius(radiusU)/radiusU end
+        local taken = G.Runs.Feed(patch,pos,volume,radiusU,kind,tr,oxy,btype)
 		if taken > 0 then
 			volume = volume - taken
 			if volume < 0.05 then return true end
@@ -791,17 +930,17 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 	if kind == 1 then
 		if floorish and volume >= 4 then
 			local p = PoolAt(pos, n, radiusU + 1.5)
-			if p then PoolAdd(p, volume, btype, oxy) Ripple(p, pos, radiusU * 1.5 + 0.8) else NewPool(pos, n, volume, btype, oxy, radiusU) end
+			if p then PoolAdd(p, volume, btype, oxy,pos) Ripple(p, pos, radiusU * 1.5 + 0.8) else NewPool(pos, n, volume, btype, oxy, radiusU,kindName,tr) end
 			return true
 		end
 		local rs = math.Clamp(sqrt(volume / (math.pi * 0.4)) * MM, radiusU, 30)
-		NewStain(pos, n, Tangent(n), rs / BODY[6], rs / BODY[6], 6, math.random() < 0.5, 0.9, 0.4, volume, btype, oxy, wetMul)
+		NewStain(pos, n, Tangent(n), rs / BODY[6], rs / BODY[6], 6, math.random() < 0.5, 0.9, 0.4, volume, btype, oxy, wetMul, nil, tr, wall and rs>=.49 and vel or nil,rs)
 		return true
 	end
 	if kind == 0 or kind == 2 then
 		if floorish then
 			local p = PoolAt(pos, n, 0)
-			if p then PoolAdd(p, volume, btype, oxy) Ripple(p, pos, radiusU * 2.2) return true end
+			if p then PoolAdd(p, volume, btype, oxy,pos) Ripple(p, pos, radiusU * 2.2) return true end
 		end
 		if Crowded(px, py, pz, volume) then L.stats.skipped = L.stats.skipped + 1 return true end
 		local sinA = sp > 1e-3 and abs(vel:Dot(n)) / sp or 1
@@ -811,7 +950,7 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 		if e > 1.5 then
 			local t = Tangent(n, vel)
 			local c = L.CELL.oblique[math.random(1, 2)]
-			NewStain(pos, n, t, rs * e / OBLIQUE_LEN, rs / BODY[c], c, math.random() < 0.5, 0.95, h, volume, btype, oxy, wetMul)
+			NewStain(pos, n, t, rs * e / OBLIQUE_LEN, rs / BODY[c], c, math.random() < 0.5, 0.95, h, volume, btype, oxy, wetMul, nil, tr, motion,rs,e)
 		else
 			-- (1.26.7) any of the droplet shapes, each a little squashed one way or the other (players: "only two or three
 			-- textures for the spatter")
@@ -820,7 +959,7 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 			elseif sp < 420 then c = ({ 0, 1, 2, 3, L.CELL.small })[math.random(1, 5)]
 			else c = ({ 0, 1, 2, 2 })[math.random(1, 4)] end
 			local sq = 0.88 + math.random() * 0.24
-			NewStain(pos, n, Tangent(n), rs / BODY[c] * sq, rs / BODY[c] / sq, c, math.random() < 0.5, 0.95, h, volume, btype, oxy, wetMul)
+			NewStain(pos, n, Tangent(n), rs / BODY[c] * sq, rs / BODY[c] / sq, c, math.random() < 0.5, 0.95, h, volume, btype, oxy, wetMul, nil, tr, motion,rs,e)
 		end
 		return true
 	end
@@ -832,7 +971,7 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 		local w = radiusU
 		local h = math.Clamp(volume / (math.max(L0, 0.5) * 2 * w / (MM * MM)), 0.01, 1.5)
 		local alpha = math.Clamp(0.35 + h * 2.5, 0.3, 0.95)
-		NewStain(pos + vel * 0.5, n, t, half + w * 0.8, w / BODY[c], c, math.random() < 0.5, alpha, h, volume, btype, oxy, wetMul, kind == 7)
+		NewStain(pos + vel * 0.5, n, t, half + w * 0.8, w / BODY[c], c, math.random() < 0.5, alpha, h, volume, btype, oxy, wetMul, kind == 7,tr)
 		return true
 	end
 	if kind == 5 then
@@ -855,7 +994,7 @@ function L.WorldImpact(pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 	if kind == 6 then
 		local R = math.Clamp(radiusU, 1, 40)
 		local alpha = math.Clamp(0.2 + volume / (R * R * 25), 0.2, 0.85)
-		NewStain(pos, n, Tangent(n), R / BODY[13], R / BODY[13], 13, math.random() < 0.5, alpha, 0.05, volume, btype, oxy, wetMul)
+		NewStain(pos, n, Tangent(n), R / BODY[13], R / BODY[13], 13, math.random() < 0.5, alpha, 0.05, volume, btype, oxy, wetMul,nil,tr)
 		return true
 	end
 	return true
@@ -880,7 +1019,7 @@ function L.DepthAt(pos)
 				for _, s in ipairs(l) do
 					if s.cell ~= L.CELL.shoe and s.cell ~= L.CELL.pad and s.cell ~= L.CELL.hand and s.cell ~= 12 then
 						local ex, ey, ez = pos.x - s.x, pos.y - s.y, pos.z - s.z
-						local r = math.min(s.hu, s.hv) * 0.6
+						local r = s.contact or math.min(s.hu, s.hv) * 0.6
 						if ex * ex + ey * ey + ez * ez < r * r and now < s.wetUntil then
 							local h = s.h * math.Clamp((s.wetUntil - now) / (DryTime() * 0.3), 0, 1)
 							if h > best then best, bt, ox = h, s.btype, s.oxy end
@@ -934,6 +1073,7 @@ local DECAL_BASE = 4
 local decalMats = {}
 local REFR = { [0] = 105, 150, 120, 95, 130, 60, 110, 110 }
 local function DecalMat(shape, bt)
+    if L.remix then return RX.Decal(SHAPE[shape],bt,shape=="mist" and "0.00390625" or shape=="splat" and "0.015625" or "0.03125") end
 	bt = (bt and bt >= 0 and bt <= 7) and bt or 0
 	local key = shape .. bt
 	local m = decalMats[key]
@@ -954,7 +1094,7 @@ local function DecalMat(shape, bt)
 	end
 	local r, g, b = U.BloodColour(bt, 0.6, REFR[bt] or 105)
 	local function lin(c) c = c / 255 return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4 end
-	local want = Vector(lin(r), lin(g), lin(b))
+	local want = Vector(FilmColour(lin(r), lin(g), lin(b)))
 	local cur = m:GetVector("$color2")
 	if not cur or abs(cur.x - want.x) + abs(cur.y - want.y) + abs(cur.z - want.z) > 0.004 then m:SetVector("$color2", want) end
 	return m
@@ -971,7 +1111,11 @@ local function DecalOK()
 	return true
 end
 L.DecalOK = DecalOK
-local function Decal(ent, shape, bt, pos, n, size)
+local function Decal(ent, shape, bt, pos, n, size, bone)
+    if L.remix and RX.Project(ent,SHAPE[shape],bt,pos,n,math.Clamp(size,.3,12),bone) then
+        L.stats.bodyDecals=L.stats.bodyDecals+1
+        return true
+    end
 	local s = math.Clamp(size, 0.3, 12) / DECAL_BASE
 	local t0 = SysTime()
 	local ok = pcall(util.DecalEx, DecalMat(shape, bt), ent, pos, n, color_white, s, s)
@@ -1008,7 +1152,8 @@ end
 L.reshootQ = L.reshootQ or {}
 function L.Reshoot(ent, b)
 	if not IsValid(ent) or not b then return end
-	if ent.RemoveAllDecals then ent:RemoveAllDecals() end
+	b.rxMarks=nil
+    if ent.RemoveAllDecals then ent:RemoveAllDecals() end
 	local q = L.reshootQ
 	for _, r in ipairs(b.recs) do if r.keep then q[#q + 1] = { ent, r } end end
 	for _, r in ipairs(b.recs) do if not r.keep then q[#q + 1] = { ent, r } end end
@@ -1022,7 +1167,7 @@ local function ReshootStep()
 		local ent, r = q[k][1], q[k][2]
 		if IsValid(ent) then
 			local p, nn = U.BoneToWorld(ent, r.bone, r.lp, r.ln)
-			if p and nn then Decal(ent, r.shape, r.bt, p, nn, r.size) end
+			if p and nn then Decal(ent, r.shape, r.bt, p, nn, r.size,r.bone) end
 		end
 	end
 	for k = 1, m - n do q[k] = q[k + n] end
@@ -1110,7 +1255,8 @@ function L.BodyImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretc
 	if type(bt) ~= "number" then bt = 0 end
 	if G.Props and G.Props.OnImpact then G.Props.OnImpact(ent, pos, normal, volume, kind, bt, extra and extra.props) end
 	if not bone then bone = U.NearestBone(ent, pos) end
-	local sp, sn = U.SnapToMesh(ent, pos, normal, bone)
+	local sp, sn, hitBone = U.SnapToMesh(ent, pos, normal, bone)
+    if L.remix then bone=hitBone or bone end
 	if not sn then sn = (pos - ent:WorldSpaceCenter()):GetNormalized() end
 	if kind == 1 then return Flow(ent, b, bone, sp, sn, volume or 0, bt) end
 	local now = CurTime()
@@ -1129,7 +1275,7 @@ function L.BodyImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretc
 		if not DecalOK() then return true end
 		rc[#rc + 1] = { p = sp, s = size, t = now }
 	end
-	Decal(ent, shape, bt, sp, sn, size)
+	Decal(ent, shape, bt, sp, sn, size,bone)
 	Record(b, ent, bone, sp, sn, shape, size, bt, kind == 2)
 	return true
 end
@@ -1178,15 +1324,23 @@ function L.DrawDrops(n, BX, BY, BZ, BVX, BVY, BVZ, BR, BS, BT, BO, trailK)
 			local c = cols[ck]
 			if not c then
 				local r, g, b = U.BloodColour(bt, oq / 9, 150)
-				c = { LinSrgb(SrgbLin(r) * E.x * 1.6), LinSrgb(SrgbLin(g) * E.y * 1.6), LinSrgb(SrgbLin(b) * E.z * 1.6) }
+				r, g, b = FilmColour(SrgbLin(r) * E.x * 1.6, SrgbLin(g) * E.y * 1.6, SrgbLin(b) * E.z * 1.6)
+				c = { LinSrgb(r), LinSrgb(g), LinSrgb(b) }
 				cols[ck] = c
 			end
 			local r, g, b = c[1], c[2], c[3]
 			local a = 235 * math.Clamp(2 * ru / (head + tail), 0.45, 1)
-			vpos:SetUnpacked(fx - sx, fy - sy, fz - sz) mPos(vpos) mTC(0, 0, 0) mCol(r, g, b, a) mAdv()
-			vpos:SetUnpacked(fx + sx, fy + sy, fz + sz) mPos(vpos) mTC(0, 1, 0) mCol(r, g, b, a) mAdv()
-			vpos:SetUnpacked(bx + sx, by + sy, bz + sz) mPos(vpos) mTC(0, 1, 1) mCol(r, g, b, a) mAdv()
-			vpos:SetUnpacked(bx - sx, by - sy, bz - sz) mPos(vpos) mTC(0, 0, 1) mCol(r, g, b, a) mAdv()
+            local u0,u1,v0,v1=0,1,0,1
+            if L.remix then
+                local tile=RX.Type(bt)
+                u0,v0=(tile%4+.01)/4,(floor(tile/4)+.01)/2
+                u1,v1=u0+.98/4,v0+.98/2
+                r,g,b,a=255,255,255,255
+            end
+			vpos:SetUnpacked(fx - sx, fy - sy, fz - sz) mPos(vpos) mTC(0,u0,v0) mCol(r, g, b, a) mAdv()
+			vpos:SetUnpacked(fx + sx, fy + sy, fz + sz) mPos(vpos) mTC(0,u1,v0) mCol(r, g, b, a) mAdv()
+			vpos:SetUnpacked(bx + sx, by + sy, bz + sz) mPos(vpos) mTC(0,u1,v1) mCol(r, g, b, a) mAdv()
+			vpos:SetUnpacked(bx - sx, by - sy, bz - sz) mPos(vpos) mTC(0,u0,v1) mCol(r, g, b, a) mAdv()
 		end
 	end)
 	mesh.End()
@@ -1196,7 +1350,7 @@ end
 local function Quads(list, pass, now)
 	local n = #list
 	if n == 0 then return end
-	mesh.Begin(MATERIAL_QUADS, n)
+	mesh.Begin(MATERIAL_QUADS, quadCount(list))
 	local ok, err = pcall(function()
 		for i = 1, n do
 			local s = list[i]
@@ -1207,7 +1361,7 @@ local function Quads(list, pass, now)
 				a = wet and s.shine * s.a * 255 * math.Clamp((s.wetUntil - now) / 20, 0, 1) or 0
 			elseif wet then r, g, b, a = s.wr, s.wg, s.wb, s.a * 255
 			else r, g, b, a = s.dr, s.dg, s.db, s.a * 255 end
-			Emit(s, r, g, b, a, false)
+			Emit(s, r, g, b, a, L.remix,not wet)
 		end
 	end)
 	mesh.End()
@@ -1223,6 +1377,7 @@ end
 -- (1.26.7) pool meshes: rings from the middle to a soft edge (built when the outline or its drying changes)
 local matPool, matPoolShine, matRipple
 local function PoolMats()
+    if L.remix then return RX.Get("pool"),nil,RX.Get("ripple") end
 	if not matPool then
 		matPool = Material("ghm_physblood/lite/pool_mod")
 		matPoolShine = Material("ghm_physblood/lite/pool_shine")
@@ -1254,7 +1409,7 @@ local function BuildPool(p, now)
 	local D = DryTime()
 	local A = PoolArea(p)
 	local h = math.Clamp(p.vol / math.max(A / (MM * MM), 1e-3), 0.05, 3)
-	if not p.E or now > (p.lightT or 0) then p.E, p.lightT = L.Light(p.pos, p.n), now + 3 end
+	if not L.remix and (not p.E or now > (p.lightT or 0)) then p.E, p.lightT = L.Light(p.pos, p.n), now + 3 end
 	local cols, scols = {}, {}
 	local wsum = 0
 	for k = 1, NR + 1 do
@@ -1264,14 +1419,30 @@ local function BuildPool(p, now)
 		-- the rim dries first, and darker (the ring dried blood leaves)
 		local w = math.Clamp((p.wetUntil - D * 0.3 * f - now) / (D * 0.35), 0, 1)
 		wsum = wsum + w
-		local wr, wg, wb = L.WetTint(p.btype, p.oxy, hk)
+		if L.remix then
+            local density=math.Clamp((hk-.3)*.055,-.05,.14)
+            local u=math.Clamp(.51+.31*f*f*f+(p.oxy or .75)*.12-density,.36,.95)
+            local v=(RX.Type(p.btype)+.12+.76*w)/8
+            cols[k]={u=u,v=v}
+        else
+        local wr, wg, wb = L.WetTint(p.btype, p.oxy, hk)
 		local dr, dg, db = L.DryTint(p.btype, hk * (kk >= NR - 1 and 1.7 or 1))
 		local a = k <= NR and 255 or 0
 		cols[k] = Color(dr + (wr - dr) * w, dg + (wg - dg) * w, db + (wb - db) * w, a)
 		local lr, lg, lb = L.Diffuse(p.btype, p.oxy, hk, p.E)
 		scols[k] = Color(lr, lg, lb, k <= NR and 255 * w * RING_SHINE[kk] or 0)
+        end
 	end
 	p.wDone = wsum
+    if L.remix then
+        local new=RX.PoolMesh(p,mod,cols)
+        DestroyPoolMesh(p)
+        p.mesh=new
+        p.dirty=false
+        p.builtT=now
+        L.stats.poolBuilds=(L.stats.poolBuilds or 0)+1
+        return
+    end
 	local nrm = p.n
 	local cpos, cu, cv = PoolVertex(p, 1, 1, 0)
 	local ring = {}
@@ -1335,13 +1506,13 @@ local function BuildPools(now)
 	end
 	for _, p in ipairs(L.pools) do
 		if left <= 0 then return end
-		if not p.mesh or (p.dirty and now - (p.builtT or 0) > Interval(p, 0.1)) then BuildPool(p, now) left = left - 1 end
+		if not p.mesh or (not p.rxNative and p.dirty and now - (p.builtT or 0) > Interval(p, 0.1)) then BuildPool(p, now) left = left - 1 end
 	end
 	local D = DryTime()
 	for _, p in ipairs(L.pools) do
 		if left <= 0 then return end
 		local drying = now > p.wetUntil - D * 0.7 and (p.wDone or 1) > 0.001
-		if drying and now - (p.builtT or 0) > math.min(Interval(p, 1.5), 6) then BuildPool(p, now) left = left - 1 end
+		if not p.rxNative and drying and now - (p.builtT or 0) > math.min(Interval(p, 1.5), 6) then BuildPool(p, now) left = left - 1 end
 	end
 end
 
@@ -1368,7 +1539,12 @@ local function DrawRipples(now, eye)
 			for q = 1, 4 do
 				local su, sv = (q == 2 or q == 3) and 1 or -1, (q >= 3) and 1 or -1
 				vpos:SetUnpacked(c.x + ux.x * su + vx.x * sv, c.y + ux.y * su + vx.y * sv, c.z + ux.z * su + vx.z * sv)
-				mesh.Position(vpos) mesh.TexCoord(0, (su + 1) * 0.5, (sv + 1) * 0.5) mesh.Color(cr, cg, cb, a) mesh.AdvanceVertex()
+				mesh.Position(vpos) local u,v=(su+1)*.5,(sv+1)*.5
+                if L.remix then
+                    local tile=RX.Type(r.p and r.p.btype)
+                    u,v=(tile%4+u)*.25,(floor(tile/4)+v)*.5
+                end
+                mesh.TexCoord(0,u,v) mesh.Color(cr,cg,cb,a) mesh.AdvanceVertex()
 			end
 		end
 	end)
@@ -1389,9 +1565,17 @@ function L.DrawWorld()
 	Quads(L.open.list, "mod", now)
 	render.SetMaterial(pmod)
 	for _, p in ipairs(L.pools) do
-		if p.mesh and InView(p.pos, p.rMax + 3, eye, 6000) then p.mesh:Draw() end
+		if p.mesh and InView(p.pos, p.rMax + 3, eye, 6000) then
+            local prior=p.rxNative
+            p.rxNative=L.remix and RX.NativePool(p,now)
+            if not p.rxNative then
+                if prior then BuildPool(p,now) end
+                if p.mesh then p.mesh:Draw() end
+            end
+        end
 	end
-	render.SetMaterial(shine)
+	if L.remix then RX.DrawWalls(now,eye) RX.DrawAir(now,eye) DrawRipples(now, eye) RX.DrawBodies(eye) return end
+    render.SetMaterial(shine)
 	for _, bt in ipairs(L.batches) do
 		if bt.shine and InView(bt.center, bt.radius, eye, 3000) then bt.shine:Draw() end
 	end
@@ -1414,6 +1598,7 @@ function L.Update(dt)
 end
 
 function L.Clear()
+    RX.ClearGPU()
 	for _, bt in ipairs(L.batches) do DestroyBatch(bt) end
 	L.batches = {}
 	L.open = { list = {}, t0 = 0 }
@@ -1495,21 +1680,27 @@ Wrap(G.Dust, "DrawStatic", Nothing)
 Wrap(G.Dust, "DrawLive", Nothing)
 Wrap(G.Dust, "Any", False)
 
-cvars.AddChangeCallback("ghmpb_render_mode", function()
+local function RefreshMode()
 	if (G.cv.rendermode and G.cv.rendermode:GetInt() or 0) == 1 and not L.ShadersPresent() then
-		MsgC(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Custom shader files are not installed in garrysmod/shaders/fxc/ — staying in built-in Non-Shader (Lite) mode.\n")
+		MsgC(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Custom shader files are not installed in garrysmod/shaders/fxc/ â€” staying in built-in Non-Shader (Lite) mode.\n")
 	end
 	L.forcedFallback = nil
 	local on = L.Decide()
-	if on == L.on then return end
+	local remix=RX.Wanted()
+    if on == L.on and remix == L.remix then return end
 	if G.Render and G.Render.ClearAll then G.Render.ClearAll() end
-	L.on = on
-	MsgN("[GHMPB] renderer: " .. (on and "lite (no shaders)" or "shaders"))
-end, "ghmpb_lite")
+	L.on,L.remix = on,remix
+    if G.Hist and G.Hist.RequestResync then G.Hist.RequestResync() end
+	MsgN("[GHMPB] renderer: " .. (remix and "RTX Remix" or on and "lite (no shaders)" or "shaders"))
+end
+cvars.AddChangeCallback("ghmpb_render_mode",RefreshMode,"ghmpb_lite")
+hook.Add("InitPostEntity","ghmpb_remix_probe",function()
+    if G.cv.rendermode:GetInt()==0 then RefreshMode() end
+end)
 
 concommand.Add("ghmpb_lite_info", function()
 	local st, pools, bodies = L.Counts()
 	MsgN(string.format("[GHMPB] renderer: %s | shader files %s | stains %d in %d batches, pools %d, bodies %d | decals %d (failed %d), run steps %d, pools joined %d, thinned %d",
-		L.on and "lite" or "shaders", L.ShadersPresent() and "found" or "missing", st, #L.batches, pools, bodies,
+		L.remix and "RTX Remix" or L.on and "lite" or "shaders", L.ShadersPresent() and "found" or "missing", st, #L.batches, pools, bodies,
 		L.stats.bodyDecals, L.stats.decalErrors, L.stats.runs, L.stats.merged, L.stats.skipped))
 end, nil, "GHM PhysBlood: what the lite renderer holds")

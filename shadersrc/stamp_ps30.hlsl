@@ -163,9 +163,36 @@ PS_OUTPUT main(PS_INPUT i)
 		{
 			// continuous bleeding source (nostril, lip, ear, wound weeping): soft blob with an irregular edge
 			float3 dq = d - z * n;
-			float rq = length(dq) / R * (1.0 + 0.6 * (ghmpb_vnoise(dq.xy / R * 1.6 + dq.z / R * 0.7 + seed * 19.0) - 0.5));
-			float g = exp(-rq * rq);
-			dh = vol / (GHMPB_PI * Rmm * Rmm) * g;
+			// A travelling pool front deposits an ellipse aligned with its last step.
+            // Stretch is the ratio of major and minor radii. The integral is
+            // conserved by the reciprocal scale factors. Keep other sources unchanged.
+            float g;
+            if (C3.w > 1.5)
+            {
+                float3 flow = vel - n*dot(vel,n);
+                float speed = length(flow);
+                float3 fallback = abs(n.z)<0.95 ? float3(0,0,-1) : float3(1,0,0);
+                float3 along = speed>.01 ? flow/max(speed,.01) : normalize(fallback - n*dot(fallback,n));
+                float2 localP = float2(dot(dq,along),dot(dq,cross(n,along)))/R;
+                float lengthen = 1.0+min(1.05, .6*(stretch-1.0))*saturate(speed*.05);
+                localP.x = localP.x / lengthen - .39;
+                localP.y *= lengthen;
+                g = exp(-dot(localP,localP)*1.23)*1.23;
+                vdep = flow * .37;
+            }
+            else if (stretch > 1.01 && n.z > .85)
+            {
+                float3 dir = normalize(vel - n * dot(vel,n) + 1e-6);
+                float2 localP = float2(dot(dq,dir),dot(dq,cross(n,dir))) / R;
+                float2 metric = float2(1.0/stretch,stretch);
+                g = exp(-dot(localP*localP,metric));
+            }
+            else
+            {
+                float rq = length(dq) / R * (1.0 + 0.6 * (ghmpb_vnoise(dq.xy / R * 1.6 + dq.z / R * 0.7 + seed * 19.0) - 0.5));
+                g = exp(-rq*rq);
+            }
+            dh = vol / (GHMPB_PI * Rmm * Rmm) * g;
 		}
 		else if (kind == 2)
 		{

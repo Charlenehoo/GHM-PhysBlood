@@ -3,3 +3,11 @@ native/gmod-module-base/
 dist/
 __pycache__/
 *.pyc
+
+native/remix/*.exe
+native/remix/*.dll
+native/remix/*.lib
+native/remix/*.obj
+native/remix/*.exp
+native/remix/kernel.h
+native/remix/sim.generated.hlsl

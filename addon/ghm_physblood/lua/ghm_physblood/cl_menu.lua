@@ -36,7 +36,88 @@ local function Tip(ctrl, cvar)
 end
 
 local function Check(f, label, cvar) return Tip(f:CheckBox(label, cvar), cvar) end
-local function Slider(f, label, cvar, mn, mx, dec) return Tip(f:NumSlider(label, cvar, mn, mx, dec or 2), cvar) end
+function M.NumberSlider(f, label, cvar, mn, mx, dec, send)
+    dec = dec or 2
+    local sl = f:NumSlider(label, nil, mn, mx, dec)
+    local cv = GetConVar(cvar)
+    if not cv then sl:SetEnabled(false) return sl end
+    local entry = sl.TextArea
+    local syncing, last, pending, syncAt = false, nil, nil, 0
+    local floor = cv:GetMin() or mn
+    local limit = cv:GetMax()
+    local function format(v)
+        if dec == 0 then return string.format("%.0f", v) end
+        local text = string.format("%.8f", v):gsub("0+$", ""):gsub("%.$", "")
+        return text
+    end
+    local function display(value)
+        syncing = true
+        local v = tonumber(value) or mn
+        sl:SetMinMax(math.min(mn, v), math.max(mx, v))
+        sl:SetValue(v)
+        entry:SetText(format(v))
+        syncing = false
+    end
+    local function apply(v, typed)
+        if syncing then return end
+        if not v or v ~= v or math.abs(v) > (dec == 0 and 2147483647 or 3.4028234e38)
+            or (send and not M.CanSetServer()) then
+            display(pending or cv:GetString())
+            return
+        end
+        v = math.max(floor, v)
+        if limit then v = math.min(limit, v) end
+        if dec == 0 or not typed then v = math.Round(v, dec) end
+        local value = format(v)
+        if typed then display(value) end
+        if pending == value or (not pending and tonumber(value) == tonumber(cv:GetString())) then return end
+        pending, syncAt = value, RealTime() + (send and 1 or .1)
+        if send then
+            timer.Create("ghmpb_svset_" .. cvar, .3, 1, function()
+                if M.CanSetServer() then send(cvar, value) end
+            end)
+        else
+            RunConsoleCommand(cvar, value)
+        end
+    end
+    sl:SetDefaultValue(tonumber(cv:GetDefault()) or mn)
+    entry:SetWide(74)
+    entry:SetPaintBackground(true)
+    entry:SetTooltip(limit and ("Type a number from " .. floor .. " to " .. limit .. " and press Enter.")
+        or ("Type a number and press Enter. Values above " .. mx .. " expand the slider range."))
+    -- DNumSlider clamps each keystroke. Commit the complete number on Enter or blur.
+    entry.OnChange = function() end
+    local function commit(self)
+        local text = self:GetText():gsub(",", ".")
+        apply(text:match("^%-?%d*%.?%d*$") and tonumber(text), true)
+    end
+    local lost = entry.OnLoseFocus
+    entry.OnEnter = commit
+    function entry:OnLoseFocus()
+        commit(self)
+        if lost then lost(self) end
+    end
+    function sl:OnValueChanged(v) apply(v, false) end
+    local think = sl.Think
+    function sl:Think()
+        if think then think(self) end
+        if send then
+            local can = M.CanSetServer()
+            if self.ghmpbCan ~= can then self.ghmpbCan = can self:SetEnabled(can) end
+        end
+        if self:IsEditing() then return end
+        local value = cv:GetString()
+        if pending and RealTime() < syncAt and value ~= pending then return end
+        if pending or value ~= last then
+            pending, last = nil, value
+            display(value)
+        end
+    end
+    last = cv:GetString()
+    display(last)
+    return Tip(sl, cvar)
+end
+local Slider = M.NumberSlider
 
 -- (1.26.1) how long blood takes to clot and dry at the current settings: the simulation's own drying law
 -- (ghmpb_sim_main.h: k = 1 / drying time x surface x clamp(0.3 / (h + 0.1), 0.25, 3) x (1 - crust x clotted),
@@ -136,25 +217,7 @@ local function SvCheck(f, label, cvar)
 	return Tip(cb, cvar)
 end
 local function SvSlider(f, label, cvar, mn, mx, dec)
-	local cv = GetConVar(cvar)
-	local sl = f:NumSlider(label, nil, mn, mx, dec or 2)
-	if not cv then return sl end
-	sl:SetValue(cv:GetFloat())
-	function sl:OnValueChanged(v)
-		if math.abs(v - cv:GetFloat()) < 1e-4 then return end
-		self.ghmpbSync = RealTime() + 1
-		timer.Create("ghmpb_svset_" .. cvar, 0.3, 1, function() SvSet(cvar, string.format("%." .. (dec or 2) .. "f", v)) end)
-	end
-	local think = sl.Think
-	function sl:Think()
-		if think then think(self) end
-		if not self:IsEditing() and (self.ghmpbSync or 0) < RealTime() and math.abs(self:GetValue() - cv:GetFloat()) > 1e-4 then
-			self:SetValue(cv:GetFloat())
-		end
-		local can = M.CanSetServer()
-		if self.ghmpbCan ~= can then self.ghmpbCan = can self:SetEnabled(can) end
-	end
-	return Tip(sl, cvar)
+    return M.NumberSlider(f, label, cvar, mn, mx, dec, SvSet)
 end
 
 local function Combo(f, label, cvar, choices)
@@ -374,7 +437,7 @@ end
 local function Usage()
 	if G.Lite and G.Lite.on and G.Lite.Counts then
 		local st, pools, bodies = G.Lite.Counts()
-		return string.format("Lite renderer: %d stains, %d pools, %d bodies with blood, %d drops   |   CPU %.2f ms/frame",
+		return string.format((G.Lite.remix and "RTX Remix" or "Lite renderer") .. ": %d stains, %d pools, %d bodies with blood, %d drops   |   CPU %.2f ms/frame",
 			st, pools, bodies, G.Particles.Count and G.Particles.Count() or 0, G.Render.stats and G.Render.stats.ms or 0)
 	end
 	local live, baked = 0, 0
@@ -437,8 +500,10 @@ function M.Build(frame)
 
 	local t = Tab(sheet, "Quality", "icon16/cog.png")
 	local fr = Form(t, "Renderer")
-	Combo(fr, "Renderer", "ghmpb_render_mode", { { 0, "Automatic" }, { 1, "Shaders (full look)" }, { 2, "Lite (no shaders)" } })
-	local rs = fr:Help("")
+	Combo(fr, "Renderer", "ghmpb_render_mode", { { 0, "Automatic" }, { 1, "Shaders (full look)" }, { 2, "Lite (no shaders)" }, { 3, "RTX Remix compatibility" } })
+	fr:CheckBox("RTX Remix GPU pools (optional Windows x64 module)", "ghmpb_remix_gpu")
+    fr:CheckBox("RTX Remix wet walls and flowing streaks", "ghmpb_remix_walls")
+    local rs = fr:Help("")
 	function rs:Think()
 		if (self.nextT or 0) > RealTime() then return end
 		self.nextT = RealTime() + 0.5
@@ -446,13 +511,19 @@ function M.Build(frame)
 		local have = L and L.ShadersPresent and L.ShadersPresent()
 		local SC = G.ShaderCheck
 		local st = (SC and SC.Summary) and SC.Summary(SC.result) or (have and "installed" or "not installed")
-		self:SetText("Now: " .. ((L and L.on) and "lite" or "shaders") .. "   |   shader files: " .. st)
+		if L and L.remix then
+            self:SetText("RTX Remix active. " .. string.sub(G.Remix.GPUInfo(),1,84) .. "")
+        else
+            self:SetText("Now: " .. ((L and L.on) and "lite" or "shaders") .. "   |   shader files: " .. st)
+        end
 		self:SetTextColor((SC and SC.result and SC.result.state ~= "ok") and Color(170, 70, 20) or Color(40, 40, 40))
 	end
-	-- (1.26.6) check the installed shader files against this version's pack; offers the download when they are older
-	local sb = fr:Button("Check shader files / get the shader pack")
+	local sb = fr:Button("Check Workshop shader files")
 	sb.DoClick = function() RunConsoleCommand("ghmpb_shader_check") end
-	fr:ControlHelp("Shaders: the full look - blood flows and spreads as a liquid, glossy wet film, live drying. It needs the shader files (garrysmod/shaders/fxc), which the Steam Workshop can not deliver. Lite: drawn with the game's own shaders - stains, prints, runs and growing pools on the world, decals on bodies, drops as sprites; the physics (wounds, drops, spatter, runs, footprints) is the same. Automatic picks the shaders when their files are installed. Switching removes the blood on screen.")
+	fr:ControlHelp("The Workshop addon includes the regular GMod shaders. Automatic picks the renderer for your game. Lite uses Source materials. Switching renderers clears existing blood.")
+	local rb = fr:Button("Get the RTX Remix pack for Windows x64 on GitHub")
+	rb.DoClick = function() gui.OpenURL("https://github.com/ky1001/GHM-PhysBlood/releases/tag/v2.1.17") end
+	fr:ControlHelp("GMod RTX can draw stains and growing pools on its own. For GPU pools, wet walls and airborne mist, install the Remix pack and enable ray tracing. Run ghmpb_remix_info to check the renderer.")
 	Slider(fr, "Lite: stains kept", "ghmpb_lite_stains", 200, 50000, 0)
 	fr:ControlHelp("Lite pools grow as blood does: round the edges of the floor, along walls, downhill on a slope, each a different shape, darker where they are deep; they dry from the rim in (it goes darker), and drops landing in them ripple.")
 	Check(fr, "Draw the Crisis Response splats myself (they do not vanish)", "ghmpb_splat_mesh")
@@ -485,15 +556,31 @@ function M.Build(frame)
 	Check(f, "Ultra 512x512 world patches (4x GPU/VRAM cost)", "ghmpb_ultra_512")
 	f = Form(t, "Budgets")
 	Slider(f, "Max simulated models", "ghmpb_max_entities", 1, 32, 0)
-	Slider(f, "Max simulated world patches", "ghmpb_max_patches", 4, 128, 0)
+	Slider(f, "Max simulated world patches", "ghmpb_max_patches", 4, 512, 0)
+	f:ControlHelp("Each live patch simulates one piece of floor or wall. A single spill can cross several patches. Settled stains have a separate limit in Aftermath.")
+	local liveInfo = f:Help("")
+	local updateInfo, nextInfo = liveInfo.Think, 0
+	function liveInfo:Think()
+		if updateInfo then updateInfo(self) end
+		if RealTime() < nextInfo then return end
+		nextInfo = RealTime() + 0.5
+		if G.Lite and G.Lite.on then
+			self:SetText("Lite uses its own stain limit. Patch limits apply in Shaders mode.")
+			return
+		end
+		local live, old, waiting = G.Surfaces.Counts()
+		local cap = G.Budget.Caps()
+		self:SetText(string.format("Active %d / %d   |   Waiting %d   |   Settled %d / %d\n%.2f MB per live patch. Higher limits use more GPU time and memory.",
+			live, cap.patches, waiting, old, cap.aft, G.Budget.Costs().patches))
+	end
 	Slider(f, "Max flying droplets", "ghmpb_max_particles", 100, 6000, 0)
 	Check(f, "Use the C++ native accelerator (if installed)", "ghmpb_native")
 	f = Form(t, "Frame rate")
 	f:Help("On by default: keeps full quality near you while scaling distant/hidden blood when frames drop.")
 	Check(f, "Adaptive quality (hold the frame rate)", "ghmpb_perf_adaptive")
 	Slider(f, "Target frame rate", "ghmpb_perf_target_fps", 20, 240, 0)
-	f:ControlHelp("When a lot of blood slows the game down (many bleeding bodies, dismemberment, big pools), blood far away, behind you or no longer moving loses detail first: it simulates less often, settles into the static layer sooner and jets throw fewer, bigger drops. Blood close to the camera keeps its full detail. Console: ghmpb_prof shows where the frame goes.")
-	Check(f, "Scale with the size of the fight", "ghmpb_battle_lod")
+	f:ControlHelp("Adaptive mode slows distant or hidden blood first. Heavy loads can also reduce nearby simulation rate, live slots and two-pass range. The profiler command is ghmpb_prof.")
+    Check(f, "Scale with the size of the fight", "ghmpb_battle_lod")
 	f:ControlHelp("A fight between a few NPCs keeps every detail. In a large battle (dozens of NPCs, many hits a second, many bodies bleeding) blood far away or out of view gets less detail before the frame rate drops, and fewer bodies are simulated at once - the nearest and most visible keep theirs. Blood near you and in view keeps its full detail.")
 	local gov = f:Help("")
 	local nextG = 0
@@ -538,12 +625,10 @@ function M.Build(frame)
 
 	t = Tab(sheet, "Look", "icon16/palette.png")
 	f = Form(t, "Blood look")
-	Check(f, "Enhanced two-pass surface shader (refraction, caustics & 3D bubbles)", "ghmpb_surface_enhanced")
-	f:ControlHelp("Draws live world blood in two passes (optical body + liquid coat) instead of one: bends the floor under translucent rims, focuses sun and flashlight caustics, restores 3D bubble domes and dual-scale capillary ripples, and unlocks full meniscus rim glints. Untick at any time to switch back to the classic single-pass shader.")
+	Check(f, "Wet reflections and ripples", "ghmpb_surface_enhanced")
+	f:ControlHelp("The liquid reflects its surroundings and ripples on impact. Switch off for the lighter single-pass shader.")
 	Slider(f, "Density / opacity", "ghmpb_density", 0.2, 4, 2)
 	f:ControlHelp("How quickly blood turns opaque with thickness. Thick blood hides the floor below it; thin edges and splatter stay bright and translucent.")
-	Check(f, "Pool detail (Cazanu Blood Pools)", "ghmpb_pool_detail")
-	f:ControlHelp("The blood-surface map of Cazanu Blood Pools on pools, used the way GHM PhysBlood for Arma 3 uses it: fine relief in the liquid and a little variation in its shade. Thin smears and spatter keep the plain film. Used with Cazanu's permission.")
 	Check(f, "Glossy blood", "ghmpb_glossy")
 	f:ControlHelp("Wet blood on the world reflects more: about 2.4x the reflection seen from above (Fresnel 0.065 instead of the physical 0.027), the same at low angles. The Shine slider works on top.")
 	Check(f, "Thick pools", "ghmpb_thick_pools")
@@ -557,13 +642,17 @@ function M.Build(frame)
 	Slider(f, "Gloss (sharpness of the shine)", "ghmpb_gloss", 0.2, 3, 2)
 	Slider(f, "Relief depth (dynamic normals)", "ghmpb_normal_depth", 0, 6, 2)
 	Check(f, "Thin blood follows the surface's normal map", "ghmpb_surface_normals")
+	Slider(f, "Pool branching", "ghmpb_pool_branches", 0, 1.5, 2)
+	f:ControlHelp("Controls the length and branching of fresh pools on hard floors. Zero restores the shorter spread.")
+	Slider(f, "Crevice flow", "ghmpb_wicking", 0, 2, 2)
+    f:ControlHelp("Controls flow into floor joints and cracks. Try 1 on hard floors or raise it for stronger trails. Carpet and loose ground absorb blood locally. Set to 0 to turn off extra channel flow.")
 	f:ControlHelp("Thin blood and dried stains take on the relief of the surface's own normal map - grout, cracks, wood grain, pores - and its grooves draw thin blood along them. How thick the blood must be to level it out depends on the surface: almost nothing on glass and metal, a lot on gravel, soil and grass. Deep pools are smooth.")
 	Check(f, "Separate blood for mirrored halves of models", "ghmpb_uv_mirror")
 	f:ControlHelp("Many models paint both legs (or arms) from one mirrored half of their texture. On: each side gets its own blood. Off: a wound on one leg shows on both (uses less video memory).")
 	Slider(f, "Froth", "ghmpb_froth", 0, 2, 2)
 	f:ControlHelp("Bubbles on fresh blood: coughed-up lung blood is frothy, bright arterial spurts and hard, fast impacts trap air, a slow venous pour hardly any. The froth floats and flows with the pool and bursts over a minute or so, faster as the blood clots. On floors and gentle slopes.")
 	Slider(f, "Pool ripples", "ghmpb_pool_ripples", 0, 3, 2)
-	f:ControlHelp("A drop landing in a wet pool sends a ring wave out through it, and blood welling into a pool from a body stirs its surface. 0 = none.")
+	f:ControlHelp("Drops, incoming streams and footsteps bend the wet reflections. Waves spread and fade faster in viscous pools. Set to 0 to disable these waves. Enhanced world rendering is required for moving normals.")
 	f = Form(t, "Reflections and lights")
 	Slider(f, "Reflection probes (groups of blood)", "ghmpb_reflect_probes", 0, 6, 0)
 	f:ControlHelp("Each group of blood nearest to you gets a live reflection of what stands round it - walls, lamps, bodies, you - rendered from the middle of the group and refreshed while you play, so pools mirror the real scene instead of the map's baked cubemap. 0 = the map's cubemap only (the default: the probes' extra views can make the shadows of bodies lying in the blood flicker).")
@@ -572,6 +661,8 @@ function M.Build(frame)
 	Check(f, "Highlights from the map's lamps and flashlights", "ghmpb_map_lights")
 	f:ControlHelp("The strongest lights around each group of blood - lamps of the map, dynamic lights, projected textures, other players' flashlights - each put a glint in the wet blood (your own flashlight always does). The light ON the blood already comes from every light in the game.")
 	f = Form(t, "Blood colour")
+	Check(f, "Correct oversaturation in HDR", "ghmpb_hdr_correction")
+	f:ControlHelp("Only affects blood when the game is rendering in HDR. Lite applies it to new marks. Your saved colours stay the same.")
 	Slider(f, "Fresh blood brightness", "ghmpb_color_fresh", 0.3, 3, 2)
 	f:ControlHelp("Wet blood: higher is lighter and redder (thin splatter scarlet, pools crimson), lower is darker and more opaque.")
 	Slider(f, "Dried / old blood brightness", "ghmpb_color_dry", 0.3, 3, 2)
@@ -685,6 +776,19 @@ function M.Build(frame)
 	f:ControlHelp("Higher: blood stays in thick, round beads and pools instead of spreading thin.")
 	Slider(f, "Viscosity", "ghmpb_viscosity", 0.3, 4, 2)
 	Slider(f, "Body motion influence", "ghmpb_motion", 0, 1, 2)
+	f = Form(t, "Blood on characters")
+	Check(f, "Dynamic NPC bleeding", "ghmpb_npc_flow")
+	f:ControlHelp("Wounds share a pulse and follow moving limbs. In Shaders mode, blood follows wet tracks on skin and soaks into fabric. This also applies to the NPC's ragdoll.")
+	local classic = Check(f, "Classic character blood spread", "ghmpb_classic_stains")
+	local spread = Slider(f, "Compact stain size", "ghmpb_body_stain_size", 0.3, 1, 2)
+	spread:SetEnabled(not G.cv.classicstains:GetBool())
+	local checkThink = classic.Think
+	function classic:Think()
+		if checkThink then checkThink(self) end
+		local enabled = not G.cv.classicstains:GetBool()
+		if spread:IsEnabled() ~= enabled then spread:SetEnabled(enabled) end
+	end
+	f:ControlHelp("In Shaders mode, Classic restores wider spread and heavier flow on new character stains. Turn it off to use your compact size again. Floors and walls stay the same.")
 	f = Form(t, "Runs on walls")
 	Slider(f, "Runs (0 = off)", "ghmpb_wall_runs", 0, 4, 2)
 	f:ControlHelp("Wet blood on a wall runs once there is more of it than its lower edge can hold: big drops, arterial hits and clusters of spatter shed rivulets that meander down, follow earlier runs, merge, leave a thin trail and stop in a small bead when their blood runs out. Higher: runs start from less blood.")
@@ -822,6 +926,10 @@ function M.Build(frame)
 	Slider(f, "Speed / throw distance", "ghmpb_splat_speed", 0.25, 3, 2)
 	Slider(f, "Cone width", "ghmpb_splat_spread", 0.3, 3, 2)
 	Check(f, "Blood mist on impacts (cloud + fine misting stains)", "ghmpb_mist")
+    if G.Remix and G.Remix.Detected() then
+        Check(f, "RTX Remix airborne droplets and mist", "ghmpb_remix_aerosol")
+        Check(f, "Guide blood with Remix height and roughness maps", "ghmpb_remix_relief")
+    end
 	Check(f, "Cast-off from bloody weapons", "ghmpb_castoff")
 	Check(f, "Drops skip and splash (ricochet streaks, secondary droplets)", "ghmpb_drop_bounce")
 	Slider(f, "Longest drop stain (length / width)", "ghmpb_streak_max", 1.5, 10, 1)
@@ -895,7 +1003,7 @@ function M.Build(frame)
 	Slider(f, "Max aftermath world patches", "ghmpb_aftermath_max", 16, 4096, 0)
 	Slider(f, "Max bodies keeping blood", "ghmpb_aftermath_bodies", 4, 256, 0)
 	Combo(f, "Aftermath resolution", "ghmpb_aftermath_res", { { 128, "128 - lowest memory" }, { 256, "256 - default" }, { 512, "512 - sharpest" } })
-	f:ControlHelp("Each aftermath world patch covers 76 x 76 cm and uses 64 KB (128), 256 KB (256) or 1 MB (512) of video memory.")
+	f:ControlHelp("Each settled world patch covers 76 x 76 cm and uses about 128 KB (128), 512 KB (256) or 2 MB (512) of video memory.")
 	f:Button("Remove old blood now", "ghmpb_clear_aftermath")
 
 	t = Tab(sheet, "Bleeding", "icon16/heart.png")
@@ -1041,8 +1149,8 @@ hook.Add("PopulateToolMenu", "ghmpb_menu", function()
 		b.DoClick = function() M.Open() end
 		p:ControlHelp("Also: console ghmpb_menu, or hold C and click the PhysBlood icon.")
 		p:CheckBox("Enable", "ghmpb_enable")
-		p:NumSlider("Cell resolution (1-4)", "ghmpb_quality", 1, 4, 0)
-		p:NumSlider("Edge smoothing (0-2)", "ghmpb_smooth", 0, 2, 0)
+		Slider(p, "Cell resolution (1-4)", "ghmpb_quality", 1, 4, 0)
+		Slider(p, "Edge smoothing (0-2)", "ghmpb_smooth", 0, 2, 0)
 		p:CheckBox("Blood coagulates", "ghmpb_coagulation")
 		p:CheckBox("Keep settled blood (aftermath layer)", "ghmpb_aftermath")
 		p:CheckBox("Keep the mess forever", "ghmpb_keep_forever")
@@ -1088,9 +1196,10 @@ function M.UltraNotice()
 	txt:Dock(FILL)
 	txt:DockMargin(4, 4, 4, 4)
 	txt:InsertColorChange(235, 235, 235, 255)
-	txt:AppendText("GHM PhysBlood is set to the Ultra preset: the best-looking blood, and it no longer turns the quality down by "
-		.. "itself.\n\nFPS might suffer, most of all in big fights or on older graphics cards. Want to change that?")
-	function txt:PerformLayout() if self.SetFontInternal then self:SetFontInternal("DermaDefault") end end
+	local adaptive=G.cv.perfadapt:GetBool()
+    local cap=G.Entities and G.Entities.LiveCap and G.Entities.LiveCap() or "?"
+    txt:AppendText("Ultra preset. Adaptive performance is "..(adaptive and "on" or "off")..". Current live budget is "..cap..".\\n\\n"..(adaptive and "The live budget and update rate can fall during large fights." or "Fixed quality can cost more during large fights.").." Change these in Quality.")
+    function txt:PerformLayout() if self.SetFontInternal then self:SetFontInternal("DermaDefault") end end
 	local row = vgui.Create("DPanel", fr)
 	row:Dock(BOTTOM)
 	row:SetTall(28)

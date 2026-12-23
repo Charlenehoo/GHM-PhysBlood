@@ -170,9 +170,11 @@ local function Mat(kind)
 	local k = KIND[kind] or 0
 	local m = mats[k]
 	if not m then
-		m = GPU.Mat("hole" .. k, "model_vs30", "hole_ps30", GPU.Merge(GPU.ModelFlags, {
+		-- The framebuffer is decoded by hole_ps30. Encode its linear result once on write.
+		-- A distinct material name also prevents old colour state surviving a Lua refresh.
+		m = GPU.Mat("hole_srgb_" .. k, "model_vs30", "hole_ps30", GPU.Merge(GPU.ModelFlags, {
 			["$basetexture"] = "_rt_FullFrameFB", ["$linearread_basetexture"] = 1,
-			["$cull"] = 1, ["$depthtest"] = 1, ["$linearwrite"] = 1 }))
+			["$cull"] = 1, ["$depthtest"] = 1, ["$linearwrite"] = 0 }))
 		mats[k] = m
 	end
 	return m, k

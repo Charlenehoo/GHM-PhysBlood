@@ -37,6 +37,7 @@ sampler FBBlurT : register(s6);     // (PhysBlood 2.0) shared quarter-res linear
 sampler MatT   : register(s7);
 #define GHMPB_WORLD 1
 #include "ghmpb_shade.h"
+#include "ghmpb_pigment.h"
 #if GHMPB_CAZ
 #include "ghmpb_caz.h"
 #endif
@@ -199,7 +200,7 @@ float4 main(PS_INPUT i) : COLOR
 	float rem2 = SC2.w - 1024.0 * ghmpb_serumOn() - ghmpb_matId() * 32.0;
 	gDbg = floor(rem2 / 4.0 + 0.01);
 	float smoothMode = rem2 - gDbg * 4.0;
-	float tx = SC0.z;
+	float tx = abs(SC0.z);
 	float2 uv0 = i.t0.xy;
 	float3 P = i.wpos.xyz;
 	float3 Ng = normalize(i.t3.xyz);
@@ -277,9 +278,9 @@ float4 main(PS_INPUT i) : COLOR
 	guv = frac(guv / 16.0) * 16.0;
 	if (smoothMode > 1.5)
 	{
-		// organic sub-texel edges: warp the lookup by a smooth noise of about one texel
-		float2 q = guv / tx * 0.45;
-		uv += (float2(ghmpb_vnoise(q), ghmpb_vnoise(q + 37.1)) - 0.5) * tx * 1.6;
+		// organic sub-texel edges: warp the lookup by a smooth noise of a fraction of one texel
+		float2 q = guv / tx * 0.24;
+		uv += (float2(ghmpb_vnoise(q), ghmpb_vnoise(q + 37.1)) - 0.5) * tx * 0.40;
 	}
 	bool cubic = smoothMode > 0.5;
 	float altF;
@@ -289,7 +290,7 @@ float4 main(PS_INPUT i) : COLOR
 	// the surface breaks thin blood up (1.16.0): sand grains and concrete pores speckle the edges, blood runs into the
 	// gaps between gravel stones and off their tops, grass holds it on its blades
 	float4 m2 = ghmpb_mat(2.0, 0.0);
-	[branch] if (m2.z > 0.0)
+	[branch] if (m2.z > 0.0 && h < .25)
 	{
 		float2 gp = guv / tx * m2.w;
 		float gn;
@@ -298,7 +299,7 @@ float4 main(PS_INPUT i) : COLOR
 		else if (grainKind > 0.5) { float2 gg; gn = 1.0 - smoothstep(0.0, 0.35, ghmpb_crack(gp, gg)); }
 		else gn = 0.6 * ghmpb_vnoise(gp) + 0.4 * ghmpb_vnoise(gp * 2.3 + 7.1);
 		// (thick blood levels it: a pool is a pool)
-		float gm = lerp(lerp(1.0 - m2.z, 1.0 + m2.z, gn), 1.0, smoothstep(0.3, 1.2, h));
+		float gm = lerp(lerp(1.0 - m2.z, 1.0 + m2.z, gn), 1.0, smoothstep(.04, .25, h));
 		h *= gm;
 		s *= gm;
 	}
@@ -318,8 +319,13 @@ float4 main(PS_INPUT i) : COLOR
 	if (cubic)
 	{
 		// (1.25.0: a little wider - the edge is anti-aliased over about a pixel and a half, no stair steps or grain)
-		float aw = max(fwidth(amount) * 1.1, 2e-4);
-		cov = smoothstep(0.004 - aw, 0.004 + aw, amount);
+		// Filter the contact line without exposing a 2x2 derivative block on dry texels.
+		float aw = clamp(fwidth(amount) * .78, .004, .009 + amount * .73);
+		#if GHMPB_ARMA
+        cov = smoothstep(.004 - .66*aw, .009 + 1.32*aw, amount);
+#else
+        cov = smoothstep(0.004 - aw, 0.004 + aw, amount);
+#endif
 	}
 	else
 	{
@@ -425,7 +431,7 @@ float4 main(PS_INPUT i) : COLOR
 		float minNbH = min(min(hL0, hR0), min(hU0, hD0));
 		rimW = smoothstep(0.018, 0.065, h) * (1.0 - smoothstep(0.004, 0.016, minNbH));
 	}
-	slope *= lerp(lerp(0.2, 0.08, smoothstep(0.3, 1.2, h)), 1.0, max(rimW, dentAbs));
+	slope *= lerp(lerp(.19, .035, smoothstep(.09, .65, h)), 1.0, max(rimW, dentAbs));
 #else
 	if (cubic)
 	{
@@ -496,10 +502,13 @@ float4 main(PS_INPUT i) : COLOR
 #else
 	f.h = h;
 #endif
-	f.s = s; f.clot = fm.z; f.slope = slope;
+	#if GHMPB_STATIC && GHMPB_ARMA
+    slope *= .44+.56*smoothstep(.00004,.0064,dot(slope,slope));
+#endif
+    f.s = s; f.clot = fm.z; f.slope = slope;
 	f.alt = altF;
 #if GHMPB_CAZ
-	f.oxy = caz_oxy(oxyF, cazD, cazW);
+	f.oxy = caz_oxy(oxyF, cazD, .12*cazW);
 #else
 	f.oxy = oxyF;
 #endif
@@ -560,10 +569,14 @@ float4 main(PS_INPUT i) : COLOR
 #else
 		float3 fbS = fbBlur(suv);
 #endif
-		float3 E = ghmpb_irradiance(fbS, albedo);
+		// Do not treat ground pigment as a change in illumination.
+        float3 incident = ghmpb_shIrradiance(Ng,SC15,SC16,SC17);
+        float3 poolLight = incident / (.58 + .68*ghmpb_luma(incident));
+        float bodyDepth = smoothstep(.016,.095,h);
+        float3 E = lerp(ghmpb_irradiance(fbS, albedo),poolLight,bodyDepth);
 		// the film shading in two parts with the screen-space reflection in between (see ghmpb_filmSpec)
-		GHMPB_Spec sp = ghmpb_filmSpec(E, saturate(ghmpb_luma(fbS) * 6.0 + 0.05), Ng, P, f, q, 1.0);
-		float roughR = lerp(lerp(max(ghmpb_roughSub(), 0.12), 0.03, smoothstep(0.02, 0.2, h)), 0.13, smoothstep(0.6, 0.95, fm.z));
+		GHMPB_Spec sp = ghmpb_filmSpec(E, saturate(ghmpb_luma(E) * 3.0 + 0.05), Ng, P, f, q, 1.0);
+		float roughR = lerp(lerp(max(ghmpb_roughSub(), 0.12), 0.142, smoothstep(0.02, 0.2, h)), 0.205, smoothstep(0.6, 0.95, fm.z));
 		float reflConf;
 		// (1.17.0: the relief tilts the screen-space ray only partly - the sloped far side of a fresh, still mounded
 		// pool seen from above reflected nearly level rays that landed on the lit floor beyond: a flat white half
@@ -603,10 +616,10 @@ float4 main(PS_INPUT i) : COLOR
 		float frS = 1.0 - q.cf;
 		float rEnvS = min(ghmpb_reflScale() * (1.0 + 0.30 * ghmpb_freshShine() * frS), 1.0);
 		float kS = min(max(min(ghmpb_sharpScale(frS), 2.2) / max(rEnvS, 1e-4), 1.0), 2.2);
-		sp.Fr = min(sp.Fr, 0.35);
+		sp.Fr = min(sp.Fr, 0.14);
 		sp.col += sp.Fr * (reflIn * kS - sp.env) * reflConf;
 #else
-		sp.Fr = min(sp.Fr, 0.35);
+		sp.Fr = min(sp.Fr, 0.14);
 		sp.col += sp.Fr * (reflIn - sp.env) * reflConf;
 #endif
 		// (1.19.0, pool look: light that went through the blood to the floor and back was scattered on the way - under wet
@@ -614,7 +627,7 @@ float4 main(PS_INPUT i) : COLOR
 		// does not print through the pool. Mixed into the framebuffer colour handed over: worked out inside, the decode ran
 		// the shader out of temp registers)
 		// (1.25.0: all of it under thick blood - with the opaque layers of ghmpb_filmDiffuse a pool shows nothing of the floor)
-		float hideK = smoothstep(0.02, 0.3, h);
+		float hideK = bodyDepth;
 		col = ghmpb_filmDiffuse(lerp(fb, E * albedo, hideK), E, f, q, sp, SC18.w, 1.0);
 #if GHMPB_ARMA
 		// (PhysBlood 2.0.1) Exact match to live surfbase_ps30 deep crimson-to-oxblood optics (red blood only; alien/other keeps KM)
@@ -624,15 +637,10 @@ float4 main(PS_INPUT i) : COLOR
 			float NoVa = saturate(dot(sp.N, sp.V));
 			float nvTa = sqrt(1.0 - (1.0 - NoVa * NoVa) / 1.82);
 			float hw = q.hL * ((1.0 / max(nvTa, 0.2) + 1.137) / 2.137);
-			float oxyA = saturate(f.oxy) * (1.0 - 0.85 * q.cf);
-			float3 kap = lerp(float3(3.6, 48.0, 74.0), float3(2.2, 42.0, 68.0), oxyA);
-			float deepDecay = 0.22 + 0.78 * exp(-0.48 * min(hw, 5.0));
-			float3 Rinf = lerp(float3(0.080, 0.0024, 0.0026), float3(0.180, 0.0046, 0.0048), oxyA) * deepDecay * (1.0 - exp(-kap * hw));
-			float3 Tr = exp(-kap * (q.hL * (1.0 + 1.0 / max(nvTa, 0.2))));
-			float opq = smoothstep(0.03, 0.20, hw);
-			float lE = ghmpb_luma(fbS) / 0.36;
-			float3 EA = (lE / (1.0 + 0.35 * lE)) * E / max(ghmpb_luma(E), 1e-4);
-			col = lerp(col, (1.0 - sp.Fr) * (EA * (Rinf + Tr * (0.28 * opq)) * lerp(1.0, min(sp.dmul, 1.0), 0.72) + Tr * ((1.0 - opq) * fb)) + sp.col, smoothstep(0.003, 0.03, q.hL));
+			float3 EA = E;
+            float3 pigment = ghmpb_poolPigment(hw,s,f.oxy,q.cf);
+            float3 layer = (1.0 - sp.Fr) * (EA * pigment * lerp(1.0,min(sp.dmul,1.0),.20));
+            col = ghmpb_layeredPool(col,fb,layer,sp.col,hw,s,q.cf);
 		}
 #endif
 		// boiling / acid foam on the wet blood (1.17.0; here, after the film shading, which is at the ps_3_0 register
@@ -668,6 +676,7 @@ float4 main(PS_INPUT i) : COLOR
 			col = col * (1.0 - 0.35 * bb + 1.7 * rimB) + Eb2 * float3(0.55, 0.42, 0.40) * pow(gl, 7.0);
 		}
 #endif
+		col = lerp(col, dot(col, float3(.2126,.7152,.0722)), (SC0.z < 0.0 ? lerp(.035, .11, step(.5, ghmpb_pairCodeAt(SC1.y))) : 0.0));
 		col = lerp(fb, col, saturate(alive));
 	}
 	// (2.1.0) Preserved porous outward capillary soaking rim on aftermath patches (re-sampled late to keep temp regs <= 32!)

@@ -784,33 +784,32 @@ local VM_SKIP_FLAGS = bit.bor(
 	STUDIO_SSAODEPTHTEXTURE or 0x08000000
 )
 S.vmDraws = S.vmDraws or 0
-local function DrawVMNow(ent, E)
-	inVM = true
-	local ok, err = pcall(E.DrawViewModel, ent)
-	inVM = false
-	if E.VMPassEnd then E.VMPassEnd() end
-	render.MaterialOverrideByIndex()
-	S.vmDraws = S.vmDraws + 1
-	if not ok then
-		S.errors = (S.errors or 0) + 1
-		if S.errors < 10 then ErrorNoHalt("[GHMPB] view model blood: " .. tostring(err) .. "\n") end
+local function PaintFirstPerson(ent,E)
+	if E.VMPassBegin then E.VMPassBegin(ent) end
+	if #S.vmQueue > 0 then S.HandsBloodNow(ent) end
+	if E.domains and E.domains[ent] and E.DrawViewModel then
+		E.DrawViewModel(ent)
+		S.vmDraws=S.vmDraws+1
 	end
 end
 local function DrawVM(ent, flags)
-	if inVM or not IsValid(ent) then return end
-	if U.IsSecondaryPass and U.IsSecondaryPass() then return end
-	if type(flags) == "number" and flags ~= 0 and bit.band(flags, VM_SKIP_FLAGS) ~= 0 then return end
-	local f = FrameNumber()
-	if ent._ghmpbVmFrame == f then return end
-	ent._ghmpbVmFrame = f
-	local E = G.Entities
-	if E and E.VMPassBegin then E.VMPassBegin(ent) end
-	if #S.vmQueue > 0 then S.HandsBloodNow(ent) end
-	if not E or not E.domains or not E.domains[ent] or not E.DrawViewModel then
-		if E and E.VMPassEnd then E.VMPassEnd() end
-		return
+	if inVM or not IsValid(ent) or U.IsSecondaryPass() then return end
+	if not G.cv.vmblood or not G.cv.vmblood:GetBool() then return end
+	if type(flags)=="number" and flags~=0 and bit.band(flags,VM_SKIP_FLAGS)~=0 then return end
+	local E=G.Entities
+	if not E or (#S.vmQueue==0 and not (E.domains and E.domains[ent])) then return end
+	local f=FrameNumber()
+	if ent._ghmpbVmFrame==f then return end
+	ent._ghmpbVmFrame=f
+	inVM=true
+	local ok,err=pcall(PaintFirstPerson,ent,E)
+	inVM=false
+	if E.VMPassEnd then E.VMPassEnd() end
+	if not ok then
+		render.MaterialOverrideByIndex()
+		S.errors=(S.errors or 0)+1
+		if S.errors<10 then ErrorNoHalt("[GHMPB] view model blood: "..tostring(err).."\n") end
 	end
-	DrawVMNow(ent, E)
 end
 hook.Add("PostDrawViewModel", "ghmpb_vmblood", function(vm, ply, wep, flags)
 	DrawVM(vm, flags)

@@ -4,10 +4,9 @@ rem  GHM PhysBlood - shader pack uninstaller
 rem
 rem  A plain batch file: no PowerShell, no downloads, nothing encoded. Open it in Notepad to read it.
 rem  It removes only the files the installer copied:
-rem    garrysmod\shaders\fxc\ghmpbc03_*.vcs
-rem    garrysmod\lua\bin\gmcl_ghmpb_native_v6_win32.dll and gmcl_ghmpb_native_v6_win64.dll
-rem  It shows where it found Garry's Mod and asks first. Without these files the mod keeps working
-rem  in its built-in Lite renderer.
+rem    garrysmod\shaders\fxc\ghmpbc22_*.vcs
+rem  It shows where it found Garry's Mod and asks first.
+
 rem ============================================================================================
 setlocal EnableExtensions EnableDelayedExpansion
 title GHM PhysBlood - shader pack uninstaller
@@ -30,9 +29,7 @@ echo  Garry's Mod found at:
 echo    !GMOD!
 echo.
 echo  This removes:
-echo    !GMOD!\garrysmod\shaders\fxc\ghmpbc03_*.vcs
-echo    !GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win32.dll
-echo    !GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win64.dll
+echo    !GMOD!\garrysmod\shaders\fxc\ghmpbc22_*.vcs
 echo.
 choice /c YN /m " Remove them"
 if errorlevel 2 (
@@ -40,14 +37,12 @@ if errorlevel 2 (
 	goto :done
 )
 
-if exist "!GMOD!\garrysmod\shaders\fxc\ghmpbc03_*.vcs" del /q "!GMOD!\garrysmod\shaders\fxc\ghmpbc03_*.vcs"
-if exist "!GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win32.dll" del /q "!GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win32.dll"
-if exist "!GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win64.dll" del /q "!GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win64.dll"
+if exist "!GMOD!\garrysmod\shaders\fxc\ghmpbc22_*.vcs" del /q "!GMOD!\garrysmod\shaders\fxc\ghmpbc22_*.vcs"
 
-if exist "!GMOD!\garrysmod\lua\bin\gmcl_ghmpb_native_v6_win64.dll" (
+if exist "!GMOD!\garrysmod\shaders\fxc\ghmpbc22_*.vcs" (
 	echo  [!] Some files are still there. Close Garry's Mod and run this file again.
 ) else (
-	echo  Done. The mod now uses its Lite renderer.
+	echo  Done. Workshop files are unchanged.
 )
 goto :done
 

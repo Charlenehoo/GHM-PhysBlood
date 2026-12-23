@@ -45,11 +45,16 @@ function U.SplatShape(vel, n, stretch)
 	return out, stretch
 end
 
-function U.IsSecondaryPass()
-	if render.GetRenderTarget() ~= nil then return true end
-	local arc9 = ARC9
-	if arc9 ~= nil and (arc9.OverDraw or arc9.RTScopeRender or arc9.InRTScope) then return true end
+function U.IsAuxiliaryView()
+	local arc = ARC9
+	if type(arc)=='table' and (arc.OverDraw or arc.RTScopeRender or arc.InRTScope) then return true end
+	if GHMPB and GHMPB.Probes and GHMPB.Probes.rendering then return true end
+	if GHMPBR and GHMPBR.Light and GHMPBR.Light.renderingProbe then return true end
 	return false
+end
+
+function U.IsSecondaryPass()
+	return render.GetRenderTarget() ~= nil or U.IsAuxiliaryView()
 end
 
 function U.IsMainView(depth, sky, sky3d)
@@ -361,16 +366,26 @@ function U.GetCachedModelMeshes(mdl)
 	return meshes, binds
 end
 
+U.PrepareModelMeshes = U.GetCachedModelMeshes
+
 function U.ClearModelMeshCache()
 	modelMeshCache = {}
 	modelMeshOrder = {}
 end
 hook.Add("PostCleanupMap", "ghmpb_mdlmeshcache", U.ClearModelMeshCache)
 
+function U.BindSamples(mesh,inverse)
+	local key=inverse and "__ghmInverse" or "__ghmForward"
+	local rows=mesh[key]
+	if not rows then rows={} mesh[key]=rows end
+	return rows
+end
+
 local SNAP_PER_BONE = 240
-local function BuildBoneVerts(mdl)
+local function BuildBoneVerts(mdl,checkpoint)
 	local meshes, binds = U.GetCachedModelMeshes(mdl)
 	if not meshes or not binds then return false end
+    if checkpoint then checkpoint() end
 	local kept, totalVerts = {}, 0
 	for _, m in ipairs(meshes) do
 		local mat = string.lower(m.material or "")
@@ -379,7 +394,7 @@ local function BuildBoneVerts(mdl)
 		if not skip then
 			local verts = m.verticies
 			if verts and #verts > 0 then
-				kept[#kept + 1] = verts
+				kept[#kept + 1] = m
 				totalVerts = totalVerts + #verts
 			end
 		end
@@ -397,7 +412,7 @@ local function BuildBoneVerts(mdl)
 	local sumF, sumI, probeN = 0, 0, 0
 	for mi = 1, #kept do
 		if probeN >= 128 then break end
-		local verts = kept[mi]
+		local verts = kept[mi].verticies
 		local nv = #verts
 		local pStep = math.max(1, math.floor(nv / 32))
 		for i = 1, nv, pStep do
@@ -418,20 +433,31 @@ local function BuildBoneVerts(mdl)
 	end
 	local function build(inv)
 		local c, sum, n = {}, 0, 0
+		local p=Vector()
 		local mats = inv and matsI or matsF
 		for mi = 1, #kept do
-			local verts = kept[mi]
+			local samples=GHMFL and GHMFL.Model and GHMFL.Model.bindSamples and U.BindSamples(kept[mi],inv)
+			local verts = kept[mi].verticies
 			local nv = #verts
 			local stride = nv > 4000 and math.max(globalStride, math.floor(nv / 2000)) or globalStride
 			for i = 1, nv, stride do
+                if checkpoint and (i-1)%(128*stride)==0 then checkpoint() end
 				local v = verts[i]
 				local wb, ww = nil, -1
 				for _, w in ipairs(v.weights or {}) do if w.weight > ww then wb, ww = w.bone, w.weight end end
 				local M = wb and mats[wb]
 				if M and v.pos and v.normal then
-					local lp = M * v.pos
-					local ln = (M * (v.pos + v.normal)) - lp
-					ln:Normalize()
+					local lp,ln
+					if samples then lp,ln=samples[2*i-1],samples[2*i] end
+					if not lp then
+						lp=M*v.pos
+						p:Set(v.pos)
+						p:Add(v.normal)
+						ln=M*p
+						ln:Sub(lp)
+						ln:Normalize()
+						if samples then samples[2*i-1],samples[2*i]=lp,ln end
+					end
 					local list = c[wb]
 					if not list then list = {} c[wb] = list end
 					list[#list + 1] = { lp, ln }
@@ -450,49 +476,69 @@ local function BuildBoneVerts(mdl)
 		c = (ma <= mb) and a or b
 	end
 	for bone, list in pairs(c) do
-		if #list > SNAP_PER_BONE then c[bone] = U.Thin(list, SNAP_PER_BONE) end
+		if #list > SNAP_PER_BONE then c[bone] = U.Thin(list, SNAP_PER_BONE, checkpoint) end
 	end
 	return c
 end
 
-function U.Thin(list, cap)
-	local function key(p, n, h)
-		local ax, ay, az = math.abs(n.x), math.abs(n.y), math.abs(n.z)
-		local f
-		if ax >= ay and ax >= az then f = n.x >= 0 and 0 or 1 elseif ay >= az then f = n.y >= 0 and 2 or 3 else f = n.z >= 0 and 4 or 5 end
-		return ((math.floor(p.x / h) * 4096 + math.floor(p.y / h)) * 4096 + math.floor(p.z / h)) * 8 + f
-	end
-	local h = 0.6
-	local cells, order
-	for _ = 1, 40 do
-		cells, order = {}, {}
-		for i = 1, #list do
-			local v = list[i]
-			local k = key(v[1], v[2], h)
-			local cl = cells[k]
-			if not cl then
-				cl = { 0, 0, 0, 0, 0, 0, 0 }
-				cells[k] = cl
-				order[#order + 1] = cl
-			end
-			local p, n = v[1], v[2]
-			cl[1], cl[2], cl[3] = cl[1] + p.x, cl[2] + p.y, cl[3] + p.z
-			cl[4], cl[5], cl[6] = cl[4] + n.x, cl[5] + n.y, cl[6] + n.z
-			cl[7] = cl[7] + 1
-		end
-		if #order <= cap then break end
-		h = h * 1.25
-	end
-	local out = {}
-	for i = 1, #order do
-		local cl = order[i]
-		local k = cl[7]
-		local n = Vector(cl[4] / k, cl[5] / k, cl[6] / k)
-		if n:LengthSqr() < 1e-6 then n = Vector(list[1][2]) end
-		n:Normalize()
-		out[#out + 1] = { Vector(cl[1] / k, cl[2] / k, cl[3] / k), n }
-	end
-	return out
+local thinScratch
+function U.Thin(list, cap, checkpoint)
+    local work=thinScratch or {{},{},{},{},{},{},{}}
+    thinScratch=nil
+    local x,y,z,face,cells,order,sums=unpack(work)
+    local floor,abs=math.floor,math.abs
+    for i=1,#list do
+        local p,n=list[i][1],list[i][2]
+        x[i],y[i],z[i]=p.x,p.y,p.z
+        local ax,ay,az=abs(n.x),abs(n.y),abs(n.z)
+        if ax>=ay and ax>=az then face[i]=n.x>=0 and 0 or 1
+        elseif ay>=az then face[i]=n.y>=0 and 2 or 3
+        else face[i]=n.z>=0 and 4 or 5 end
+        if checkpoint and i%128==0 then checkpoint() end
+    end
+    local h,count=.6,0
+    for attempt=1,40 do
+        count=0
+        for i=1,#list do
+            local k=((floor(x[i]/h)*4096+floor(y[i]/h))*4096+floor(z[i]/h))*8+face[i]
+            if not cells[k] then
+                count=count+1
+                cells[k]=count
+                order[count]=k
+                if count>cap and attempt<40 then break end
+            end
+        end
+        if count<=cap or attempt==40 then break end
+        for i=1,count do cells[order[i]]=nil end
+        h=h*1.25
+        if checkpoint then checkpoint() end
+    end
+    for i=1,count*7 do sums[i]=0 end
+    for i=1,#list do
+        local k=((floor(x[i]/h)*4096+floor(y[i]/h))*4096+floor(z[i]/h))*8+face[i]
+        local j=cells[k]*7
+        local n=list[i][2]
+        sums[j]=(sums[j])+1
+        sums[j-1]=(sums[j-1])+x[i]
+        sums[j-2]=(sums[j-2])+y[i]
+        sums[j-3]=(sums[j-3])+z[i]
+        sums[j-4]=(sums[j-4])+n.x
+        sums[j-5]=(sums[j-5])+n.y
+        sums[j-6]=(sums[j-6])+n.z
+        if checkpoint and i%128==0 then checkpoint() end
+    end
+    local out={}
+    for i=1,count do
+        local j=i*7
+        local k=sums[j]
+        local n=Vector(sums[j-4]/k,sums[j-5]/k,sums[j-6]/k)
+        if n:LengthSqr()<1e-6 then n=Vector(list[1][2]) end
+        n:Normalize()
+        out[i]={Vector(sums[j-1]/k,sums[j-2]/k,sums[j-3]/k),n}
+    end
+    for i=1,count do cells[order[i]]=nil end
+    if #x<=16384 and count<=2048 then thinScratch=work end
+    return out
 end
 
 U.meshQueue = U.meshQueue or {}
@@ -502,13 +548,91 @@ function U.QueueMesh(ent)
 	if not mdl or U.meshCache[mdl] ~= nil or U.meshQueue[mdl] then return end
 	U.meshQueue[mdl] = ent
 end
-function U.ProcessMeshQueue()
-	local mdl, ent = next(U.meshQueue)
-	if not mdl then return end
-	U.meshQueue[mdl] = nil
-	if U.meshCache[mdl] == nil then U.meshCache[mdl] = BuildBoneVerts(mdl) end
-	if IsValid(ent) and G.Anatomy and G.Anatomy.GetSkeleton then pcall(G.Anatomy.GetSkeleton, ent) end
+local pendingMesh,deadline,materialJob,materialModel
+local function checkpoint()
+    if SysTime()>=deadline then coroutine.yield() end
 end
+local function resumeMesh(sync)
+    local job=pendingMesh
+    local t=SysTime()
+    deadline=sync and math.huge or t+G.Budget.ModelSlice(.00125)
+    local ok,out=coroutine.resume(job.work)
+    G.Budget.ModelSpent(SysTime()-t)
+    if not ok or coroutine.status(job.work)=="dead" then
+        pendingMesh=nil
+        if not ok then
+            ErrorNoHalt("[GHM PhysBlood] preparing mesh "..tostring(out).."\n")
+            return
+        end
+        U.meshCache[job.mdl]=out
+        local ent=job.ent
+        local E=G.Entities
+        if not sync and not materialJob and IsValid(ent) and ent:GetModel()==job.mdl and out and E and E.ModelInfo
+            and not E.modelInfo[job.mdl] and G.cv.enable:GetBool() and not (G.Lite and G.Lite.on) then
+            materialModel=job.mdl
+            materialJob=coroutine.create(function()
+                if IsValid(ent) and ent:GetModel()==job.mdl then E.ModelInfo(ent,checkpoint) end
+            end)
+        end
+        if IsValid(ent) and ent:GetModel()==job.mdl and G.Anatomy and G.Anatomy.GetSkeleton then pcall(G.Anatomy.GetSkeleton,ent) end
+    end
+end
+local function readyMesh(mdl)
+    if pendingMesh and pendingMesh.mdl==mdl then resumeMesh(true) end
+    local c=U.meshCache[mdl]
+    if c==nil then
+        c=BuildBoneVerts(mdl)
+        U.meshCache[mdl]=c
+    end
+    return c
+end
+-- Once both representations are ready, the original triangle buffers are redundant.
+local function RetireMesh()
+    local models=G.Entities and G.Entities.modelInfo
+    if not models then return end
+    local fl=GHMFL and GHMFL.Model
+    for i=1,#modelMeshOrder do
+        local mdl=modelMeshOrder[i]
+        local mi=models[mdl]
+        if mi and mi.ok and U.meshCache[mdl] and modelMeshCache[mdl]
+            and (not fl or (fl.cache and fl.cache[mdl] and not (fl.pending and fl.pending[mdl]))) then
+            modelMeshCache[mdl]=nil
+            table.remove(modelMeshOrder,i)
+            return
+        end
+    end
+end
+function U.ProcessMeshQueue()
+    RetireMesh()
+    if pendingMesh or materialJob then return end
+    local mdl,ent=next(U.meshQueue)
+    if not mdl then return end
+    U.meshQueue[mdl]=nil
+    if U.meshCache[mdl]~=nil then return end
+    pendingMesh={mdl=mdl,ent=ent,work=coroutine.create(function() return BuildBoneVerts(mdl,checkpoint) end)}
+    resumeMesh(false)
+end
+local function advanceMaterials(sync)
+    local old=deadline
+    local t=SysTime()
+    deadline=sync and math.huge or t+G.Budget.ModelSlice(.0009)
+    local ok,err=coroutine.resume(materialJob)
+    G.Budget.ModelSpent(SysTime()-t)
+    deadline=old
+    if not ok or coroutine.status(materialJob)=="dead" then materialJob,materialModel=nil,nil end
+    if not ok then ErrorNoHalt("[GHM PhysBlood] material preparation "..tostring(err).."\n") end
+end
+function U.FinishMaterials(mdl)
+    if materialModel==mdl and materialJob and coroutine.status(materialJob)=="suspended" then advanceMaterials(true) end
+end
+hook.Add("Think","ghmpb_mesh_resume",function()
+    if pendingMesh then resumeMesh(false)
+    elseif materialJob then advanceMaterials(false) end
+end)
+hook.Add("PostCleanupMap","ghmpb_mesh_reset",function()
+    pendingMesh,materialJob,materialModel=nil,nil,nil
+    U.meshQueue={}
+end)
 hook.Add("OnEntityCreated", "ghmpb_meshq", function(ent)
 	if not IsValid(ent) then return end
 	if ent:IsWeapon() then return end
@@ -519,7 +643,7 @@ hook.Add("OnEntityCreated", "ghmpb_meshq", function(ent)
 		or ent.IsVJBaseSNPC or ent.IsZBaseNPC or ent.IsDrGNextbot
 		or string.sub(cls, 1, 4) == "npc_" or string.sub(cls, 1, 3) == "nb_"
 	if not cand then return end
-	timer.Simple(0.5, function()
+	timer.Simple(0.06, function()
 		if not IsValid(ent) then return end
 		if ent:IsNPC() or ent:IsPlayer() or ent:IsRagdoll() or ent.Type == "nextbot"
 			or (ent.IsNextBot and ent:IsNextBot()) or ent.IsVJBaseSNPC or ent.IsZBaseNPC or ent.IsDrGNextbot then
@@ -533,7 +657,7 @@ function U.RefSnapToMesh(ent, pos, nrm, bone)
 	local mdl = ent:GetModel()
 	if not mdl then return pos, nrm end
 	local c = U.meshCache[mdl]
-	if c == nil then c = BuildBoneVerts(mdl) U.meshCache[mdl] = c end
+	if c == nil then c = readyMesh(mdl) end
 	if not c then return pos, nrm end
 	bone = bone or U.RefNearestBone(ent, pos)
 	local M = ent:GetBoneMatrix(bone)
@@ -588,13 +712,20 @@ function U.InvalidateBones(ent)
 	if ent then frames[ent] = nil end
 end
 
+local function warmSlice(ent,fn)
+    local gs=ent.ghmflGore
+    local u=GHMFL and GHMFL.U
+    return gs and gs.slice and u and u.Cold and (u.preRenderSeq or 0)>0 and gs.slice.root and ent.ghmflWarmPreF==fn
+        and ent.ghmflWarmPreSeq==u.preRenderSeq and not u.Cold(ent) and ent:GetBoneMatrix(gs.slice.root)
+end
+
 function U.EnsureBones(ent, force)
 	if not IsValid(ent) or not ent.SetupBones then return end
 	local fn = FrameNumber()
 	if not force and ent.ghmpbBoneF == fn and ent:GetBoneMatrix(0) then return end
 	ent.ghmpbBoneF = fn
 	frames[ent] = nil
-	ent:SetupBones()
+	if force or not warmSlice(ent,fn) then ent:SetupBones() end
 end
 
 local function EntFrame(ent)
@@ -603,7 +734,7 @@ local function EntFrame(ent)
 	if c and c.f == fn then return c end
 	if ent:IsRagdoll() and ent:EntIndex() > 0 and ent.ghmpbBoneF ~= fn then
 		ent.ghmpbBoneF = fn
-		ent:SetupBones()
+		if not warmSlice(ent,fn) then ent:SetupBones() end
 	end
 	c = { f = fn, b = {} }
 	frames[ent] = c
@@ -943,7 +1074,7 @@ function U.SnapToMesh(ent, pos, nrm, bone, force)
 	local mdl = ent:GetModel()
 	if not mdl then return pos, nrm, bone end
 	local c = U.meshCache[mdl]
-	if c == nil then c = BuildBoneVerts(mdl) U.meshCache[mdl] = c end
+	if c == nil then c = readyMesh(mdl) end
 	if not c then return pos, nrm, bone end
 	bone = bone or U.NearestBone(ent, pos)
 	local F = BoneFrame(ent, bone)
@@ -1161,7 +1292,7 @@ end
 --   reflection in 64ths, so 0.07 was 4/64 and 0.094 is 6/64 (1.5x). Thin smears stay see-through, deep pools opaque.
 -- (1.26.12) the same calibration for the 1.26.12 pack (pool look v2 + sharp shine: the sharp reflections and highlights have
 -- their own scale in the shaders, ghmpb_sharpScale - refl stays the dim level of the blurred sky / probe reflection)
-G.SHADER_COMP_PACK = "2.1.0"
+G.SHADER_COMP_PACK = "2.1.17"
 G.SHADER_COMP = { abs = 4.5, hue = 0, dry = 6.0, refl = 0.156, deep = 1.75, redHue = 0, ageMax = 1.5, other = 0.5 }
 local NEUTRAL_COMP = { abs = 1, hue = 0, dry = 1, refl = 1, deep = 1, redHue = 0 }
 function G.ShaderComp()
@@ -1411,10 +1542,12 @@ function U.ViewCone()
 	return dst
 end
 
+local viewDelta=Vector()
 function U.InViewPos(p, r)
 	local c = U.ViewCone()
 	r = r or 0
-	local v = p - c.eye
+	local v = viewDelta
+	v:Set(p) v:Sub(c.eye)
 	local d = v:Length()
 	if d <= r then return true end
 	local cosA = v:Dot(c.fwd) / d
@@ -1427,7 +1560,8 @@ function U.InView(ent, extra)
 	local c = U.ViewCone()
 	local p = ent:WorldSpaceCenter()
 	local r = (ent:BoundingRadius() or 40) * 1.2 + (extra or 12)
-	local v = p - c.eye
+	local v = viewDelta
+	v:Set(p) v:Sub(c.eye)
 	local d = v:Length()
 	if d <= r then return true end
 	local cosA = v:Dot(c.fwd) / d

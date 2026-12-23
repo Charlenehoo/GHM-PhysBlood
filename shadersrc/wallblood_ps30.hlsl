@@ -68,9 +68,7 @@ float3 wb_ptPos(float4 a, float2 b) { return float3(wb_u16(a.x, a.y), wb_u16(a.z
 
 float4 wb_mat(float matId, float row)
 {
-	float2 uv = SC1.w > 0.5
-		? float2((matId * 2.0 + 1.0) / 2048.0, (row * 2.0 + 1.0) / 2048.0)
-		: float2((matId * 2.0 + 1.0) / 64.0,   (row * 2.0 + 1.0) / 16.0);
+	float2 uv = float2((matId * 2.0 + 1.0) / 64.0,   (row * 2.0 + 1.0) / 16.0);
 	return tex2Dlod(MatT, float4(uv, 0, 0));
 }
 
@@ -117,7 +115,7 @@ float3 wb_probeEnv(float3 P, float3 R, float rough)
 float4 main(PS_INPUT i) : COLOR
 {
 	float2 uv = i.t0.xy;
-	float tx = max(SC0.z, 1.0 / 1024.0);
+	float tx = max(abs(SC0.z), 1.0 / 1024.0);
 	// Evaluate all screen-space gradient ops (ddx/ddy/tex2Dgrad) BEFORE any [branch] or clip!
 	float2 uvx = ddx(uv), uvy = ddy(uv);
 	float4 spC = tex2Dgrad(SplatT, uv, uvx, uvy);
@@ -194,10 +192,19 @@ float4 main(PS_INPUT i) : COLOR
 	float3 V = normalize(i.eye.xyz - P);
 
 	// Liquid thickness (mm) + 4-tap Sobel meniscus normal + substrate normal bleed-through
-	float hWet = dens * dens * 0.42 * (1.0 - dryP);
+	float hWet = dens * dens * 0.59 * (1.0 - dryP);
 	float sDry = dens * dens * 0.42 * dryP;
 	float2 dGrad = float2(dR - dL, dD - dU) * (1.25 * clamp(SC1.z / 1.6, 0.25, 2.0));
-	float gl = length(dGrad);
+	// Stretch the noise in the direction of gravity projected into the patch.
+    float2 down = float2(Tu.z,Bv.z);
+    down *= rsqrt(max(.001,dot(down,down)));
+    float2 runUV = (uv-down*dot(uv,down)*.62)*62.0;
+    float2 roll = ghmpb_vnoise_grad(runUV+7.13);
+    float2 detail = ghmpb_vnoise_grad(runUV*2.08+.085*roll);
+    float film = smoothstep(.02,.31,hWet)*(1.0-.37*porosity);
+    film *= 1.0-smoothstep(.22,.84,max(length(ddx(runUV)),length(ddy(runUV))));
+    dGrad += (.26*roll+.115*detail)*film*clamp(SC1.z/1.6,0,1.8);
+    float gl = length(dGrad);
 	if (gl > 0.85) dGrad *= 0.85 / gl;
 
 	// Thick fresh beads level wall grain slightly; thin edges and dried wall blood follow brick/concrete grain closely
@@ -210,7 +217,8 @@ float4 main(PS_INPUT i) : COLOR
 	// Optics: crimson-to-oxblood when fresh -> dark coagulated brown-maroon as it dries
 	float isTyped = i.t3.w;
 	float3 modLin = ghmpb_toLinear(saturate(spC.rgb * 2.0));
-	float3 col = fb;
+	E *= clamp(1.0+.85*film*dot(N-Ng,normalize(SC11.xyz+V+.0001)),.64,1.21);
+    float3 col = fb;
 	[branch] if (cov > 0.005)
 	{
 		if (isTyped < 0.5)
@@ -239,7 +247,7 @@ float4 main(PS_INPUT i) : COLOR
 
 			// Physical dielectric top coat (glossy wet -> matte porous OR satin-glossy non-porous!)
 			float wetF = (1.0 - dryP) * smoothstep(0.02, 0.14, dens);
-			float roughWet = lerp(0.19, 0.055, dens);
+			float roughWet = lerp(0.27, 0.155, dens);
 			roughWet = lerp(roughWet, lerp(0.18, 0.38, porosity), coagP * 0.7);
 			float roughDry = porosity > 0.1 ? max(dryRough, 0.82) : clamp(dryRough, 0.20, 0.30);
 			float rough = saturate(lerp(roughWet, roughDry, dryP));
@@ -284,22 +292,29 @@ float4 main(PS_INPUT i) : COLOR
 			float reflS = clamp((floor(SC12.w) - 256.0 * floor(floor(SC12.w) / 256.0)) / 64.0 * 1.8, 0.0, 1.0);
 			float3 Fr = ghmpb_envBRDFApprox(F0s.xxx, rough, NoV) * specW * ho * ho * reflS;
 
-			float3 shaded = bloodDiff * (1.0 - Fr) + spec * specW * 1.15 + envC * Fr;
-			col = lerp(fb, shaded, cov);
+			float crest = smoothstep(.065,.35,dot(N-Ng,V));
+            float rim=smoothstep(.008,.22,1.-saturate(dot(N,Ng)));
+            float g=film*reflS*(1.-smoothstep(.2,.8,abs(Ng.z)));
+            spec+=min(E,.75)*(.20*film*crest*reflS);
+            spec+=min(envC,1.35)*g*(.024+.14*rim+.12*crest);
+            spec*=1.+.8*g;
+            float3 shaded = bloodDiff * (1.0 - Fr) + (spec / (1.0 + 3.8 * spec)) * specW + envC * Fr;
+			shaded = lerp(shaded, dot(shaded, float3(.2126,.7152,.0722)), (SC0.z < 0.0 ? 0.11 : 0.0));
+		col = lerp(fb, shaded, cov);
 		}
 		else
 		{
 			// Alien / typed CRB splats keep their exact recoloured tint + wet-to-dry dielectric sheen
 			float3 typedDiff = fb * lerp(1.0, modLin, cov);
 			float wetF = (1.0 - dryP) * cov;
-			float rough = saturate(lerp(lerp(0.20, 0.07, dens), porosity > 0.1 ? max(dryRough, 0.82) : 0.26, dryP));
+			float rough = saturate(lerp(lerp(0.27, 0.165, dens), porosity > 0.1 ? max(dryRough, 0.82) : 0.26, dryP));
 			float3 Lf;
 			float3 flash = wb_flashlight(P, Lf);
 			float Esh = ghmpb_luma(ghmpb_shIrradiance(Nb, SC15, SC16, SC17));
 			float k = clamp(ghmpb_luma(E) / max(Esh, 1e-3), 0.0, 5.0);
 			float3 spec = min(ghmpb_specGGX(N, V, normalize(SC11.xyz), SC12.rgb * (SC11.w * k), float3(0.032, 0.032, 0.032), rough), 3.0);
 			spec += min(ghmpb_specGGX(N, V, Lf, flash, float3(0.032, 0.032, 0.032), saturate(rough + 0.06)), 1.4);
-			col = typedDiff + spec * lerp(porosity > 0.1 ? 0.10 : 0.60, 1.0, wetF);
+			col = typedDiff + (spec / (1.0 + 3.8 * spec)) * lerp(porosity > 0.1 ? 0.10 : 0.60, 1.0, wetF);
 		}
 	}
 

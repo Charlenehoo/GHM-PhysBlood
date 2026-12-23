@@ -158,6 +158,7 @@ function S.EnhancedReady()
 end
 
 local function NewSlot(res)
+	GPU.ClearMesh(res)
 	S.slotCount = S.slotCount + 1
 	G.Budget.Count("patch", res)
 	local id = S.slotCount
@@ -224,9 +225,26 @@ local function NewSlot(res)
 	return s
 end
 
-local function Clear(rt) render.PushRenderTarget(rt) render.Clear(0, 0, 0, 0) render.PopRenderTarget() end
+
+
+local activeSlots = 0
+for _, p in pairs(S.patches) do
+	if p.slot then activeSlots = activeSlots + 1 end
+end
+
+local function ResetSlot(s)
+	if GPU.isDX11 then
+		s.allReset = s.allReset or {s.st[1],s.ac[1],s.aux[1],s.ex[1],s.st[2],s.ac[2],s.aux[2],s.ex[2],s.dent[1],s.dent[2],s.nrm}
+		GPU.ClearBuffers(s.allReset)
+	else
+		-- The stamp shader reads the opposite state. The solver overwrites its other outputs before any reads.
+		s.firstReset = s.firstReset or {s.st[1],s.ac[1],s.aux[1],s.ex[1],s.st[2],s.dent[1],s.nrm}
+		GPU.ClearBuffers(s.firstReset)
+	end
+end
 
 local function TakeSlot()
+	if activeSlots >= G.Budget.Caps().patches then return nil end
 	local res = PatchRes()
 	S.pool[res] = S.pool[res] or {}
 	local s = table.remove(S.pool[res])
@@ -238,8 +256,9 @@ local function TakeSlot()
 		s = NewSlot(res)
 		G.Budget.NoteCreated((SysTime() - t0) * 1000)
 	end
-	for k = 1, 2 do Clear(s.st[k]) Clear(s.ac[k]) Clear(s.aux[k]) Clear(s.ex[k]) if s.dent then Clear(s.dent[k]) end end
-	if s.nrm then Clear(s.nrm) end
+	if not s.clean then ResetSlot(s) end
+	s.clean=nil
+	activeSlots = activeSlots + 1
 	return s
 end
 
@@ -249,13 +268,19 @@ local function FreeSlot(s)
 	table.insert(S.pool[s.res], s)
 end
 
--- (1.26.8) a few free patch slots made ahead, one at a time between frames (cl_render.lua, every 0.5 s)
+local function PrepareSlot(res)
+	local spare=NewSlot(res)
+	ResetSlot(spare)
+	spare.clean=true
+	FreeSlot(spare)
+end
+
 function S.KeepReserve(want)
 	local res = PatchRes()
 	local free = S.pool[res] and #S.pool[res] or 0
 	if free >= want or not G.Budget.MayCreatePatch(res) then return false end
 	local t0 = SysTime()
-	FreeSlot(NewSlot(res))
+	PrepareSlot(res)
 	G.Budget.NoteCreated((SysTime() - t0) * 1000)
 	return true
 end
@@ -263,7 +288,7 @@ end
 function S.WarmSlot(want)
 	local res = PatchRes()
 	if (G.Budget.made.patch[res] or 0) < want and G.Budget.MayCreatePatch(res) then
-		FreeSlot(NewSlot(res))
+		PrepareSlot(res)
 		return true
 	end
 	return false
@@ -292,6 +317,8 @@ local function Shared()
 	end
 end
 
+S.PrepareMaterials = Shared
+
 local function Basis(n)
 	local U
 	if math.abs(n.z) > 0.7 then
@@ -311,26 +338,43 @@ end
 local function Count() local c = 0 for _ in pairs(S.patches) do c = c + 1 end return c end
 
 local NB4 = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } }
-local function Evict(minQuiet)
-	local worst, ws = nil, -math.huge
-	local eye = EyePos()
-	local now = CurTime()
+local retireKeys,retireScores={},{}
+local function RetirePatches(want, minQuiet)
+	if want < 1 then return end
+	local eye, now = EyePos(), CurTime()
+	local best, scores, n = retireKeys, retireScores, 0
 	for key, p in pairs(S.patches) do
-		if not p.bakeNow and not p.needSlot then
+		if p.slot and not p.bakeNow and not p.pendingBake and not S.bedJobs[key] and #p.impacts == 0 then
 			local quiet = now - p.touched
-			for m = 1, 4 do
-				local q = S.patches[S.NbKey(p, m)]
-				if q then quiet = math.min(quiet, now - q.touched) end
-			end
-			if not minQuiet or quiet >= minQuiet then
-				local score = quiet * 1.0 + p.center:Distance(eye) * 0.004 + (now > p.wetUntil and 60 or 0) + ((p.vol or 0) < 4000 and 8 or 0)
-				if score > ws then worst, ws = key, score end
+			if quiet >= minQuiet then
+				local pool = (p.vol or 0) >= 4000
+				for m = 1, 4 do
+					local q = S.patches[S.NbKey(p, m)]
+					if q then
+						quiet = math.min(quiet, now - q.touched)
+						if quiet < minQuiet then break end
+						pool = pool or (q.vol or 0) >= 4000
+					end
+				end
+				if quiet >= minQuiet then
+					local score = quiet + p.center:Distance(eye) * 0.004 + (now > p.wetUntil and 60 or 0) + (pool and 0 or 8)
+					if n < want or score > scores[n] then
+						n = math.min(n + 1, want)
+						local i = n
+						while i > 1 and score > scores[i-1] do
+							best[i], scores[i] = best[i-1], scores[i-1]
+							i = i - 1
+						end
+						best[i], scores[i] = key, score
+					end
+				end
 			end
 		end
 	end
-	if not worst then return end
-	if G.cv.aftermath:GetBool() then S.patches[worst].bakeNow = true
-	else S.RemovePatch(worst) end
+	for i = 1, n do
+		if G.cv.aftermath:GetBool() then S.patches[best[i]].bakeNow = true
+		else S.RemovePatch(best[i]) end
+	end
 end
 
 local CELL = 64
@@ -358,14 +402,31 @@ function S.IndexRemove(p)
 	S.ageDirty = true
 end
 
+local spareBeds={}
+local function takeFine(p)
+    local n=#spareBeds
+    local j=spareBeds[n]
+    if j then spareBeds[n]=nil else j={fine=true,fh={},fu={},fv={}} end
+    j.k,j.p,j.ents=0,p,p.groundEnts or {}
+    return j
+end
+local function releaseFine(job)
+    if not job or not job.fine or not job.p then return end
+    job.p,job.ents=nil,nil
+    if #spareBeds<3 then spareBeds[#spareBeds+1]=job end
+end
+
 function S.RemovePatch(key)
 	local p = S.patches[key]
 	if not p then return end
 	S.IndexRemove(p)
+	releaseFine(S.bedJobs[key])
 	S.bedJobs[key] = nil
+	if p.slot then activeSlots = activeSlots - 1 end
 	FreeSlot(p.slot)
 	S.FreeMeshes(p)
 	S.patches[key] = nil
+	S.connectionsDirty=true
 end
 
 S.BEDRES = 128
@@ -395,35 +456,42 @@ local bedFilter = {}
 local bedTr = { mask = MASK_SOLID, output = bedOut, filter = bedFilter }
 local function BedFilterFor(p)
 	for k = #bedFilter, 1, -1 do bedFilter[k] = nil end
-	local P = S.PATCH_UNITS
-	local mins, maxs = Vector(math.huge, math.huge, math.huge), Vector(-math.huge, -math.huge, -math.huge)
-	for _, c in ipairs({ p.origin, p.origin + p.U * P, p.origin + p.V * P, p.origin + p.U * P + p.V * P }) do
-		for _, q in ipairs({ c + p.N * 10, c - p.N * 10 }) do
-			mins.x, mins.y, mins.z = math.min(mins.x, q.x), math.min(mins.y, q.y), math.min(mins.z, q.z)
-			maxs.x, maxs.y, maxs.z = math.max(maxs.x, q.x), math.max(maxs.y, q.y), math.max(maxs.z, q.z)
+	local mins, maxs = p.bedMins, p.bedMaxs
+	if not mins then
+		local P=S.PATCH_UNITS
+		mins,maxs=Vector(math.huge,math.huge,math.huge),Vector(-math.huge,-math.huge,-math.huge)
+		for _,c in ipairs({p.origin,p.origin+p.U*P,p.origin+p.V*P,p.origin+p.U*P+p.V*P}) do
+			for _,q in ipairs({c+p.N*10,c-p.N*10}) do
+				mins.x,mins.y,mins.z=math.min(mins.x,q.x),math.min(mins.y,q.y),math.min(mins.z,q.z)
+				maxs.x,maxs.y,maxs.z=math.max(maxs.x,q.x),math.max(maxs.y,q.y),math.max(maxs.z,q.z)
+			end
 		end
+		p.bedMins,p.bedMaxs=mins,maxs
 	end
 	for _, e in ipairs(ents.FindInBox(mins, maxs)) do
-		if IsValid(e) and not S.IsGround(e) then bedFilter[#bedFilter + 1] = e end
+		if IsValid(e) then
+			if S.IsGround(e) then p.dynamicBed=true
+			else bedFilter[#bedFilter + 1] = e end
+		end
 	end
 end
 
 local bedS, bedE = Vector(), Vector()
+bedTr.start, bedTr.endpos = bedS, bedE
 local function BedSample(p, a, b, ents)
 	if not p.geo then S.GeoNums(p) end
 	local nx, ny, nz = p.gnx, p.gny, p.gnz
 	local ox, oy, oz = p.gox + p.gux * a + p.gvx * b, p.goy + p.guy * a + p.gvy * b, p.goz + p.guz * a + p.gvz * b
 	bedS:SetUnpacked(ox + nx * 5, oy + ny * 5, oz + nz * 5)
 	bedE:SetUnpacked(ox - nx * 9, oy - ny * 9, oz - nz * 9)
-	bedTr.start = bedS
-	bedTr.endpos = bedE
 	util.TraceLine(bedTr)
 	local tr = bedOut
 	if tr.StartSolid then return nil, true end
 	if tr.Hit and not tr.HitSky then
 		local hp, hn = tr.HitPos, tr.HitNormal
-		local h = (hp.x - ox) * nx + (hp.y - oy) * ny + (hp.z - oz) * nz
-		local hx, hy, hz = hn.x, hn.y, hn.z
+		local px, py, pz = hp:Unpack()
+		local h = (px - ox) * nx + (py - oy) * ny + (pz - oz) * nz
+		local hx, hy, hz = hn:Unpack()
 		if hx * nx + hy * ny + hz * nz > 0.55 then
 			-- (1.26.6) +-6 u as in 1.26.0: a patch takes the plane of any impact within +-5 u of it (FindPatch), so the
 			-- surface under it has to be accepted that far; +-1.35 u turned slopes into patches full of holes
@@ -486,10 +554,15 @@ local function ProbeSample(p, pr, x, y)
 end
 local PROBE_C = 8
 local function ProbeCoarse(p)
+	BedFilterFor(p)
+	local a=S.after[p.key]
+	if not p.dynamicBed and a and a.fixedBed and a.origin==p.origin and a.U==p.U and a.V==p.V and a.N==p.N then
+		p.fixedBed=true
+		return "flat",a.bedH0
+	end
 	local M = S.PROBE
 	local pr = NewProbe(p)
 	p.probe = pr
-	BedFilterFor(p)
 	for y = 0, M, PROBE_C do for x = 0, M, PROBE_C do ProbeSample(p, pr, x, y) end end
 	p.groundEnts = next(pr.ents) and pr.ents or nil
 	local coarse = (M / PROBE_C + 1) * (M / PROBE_C + 1)
@@ -497,7 +570,10 @@ local function ProbeCoarse(p)
 		local nb = 0 for _ in pairs(pr.blk) do nb = nb + 1 end
 		return "empty", nil, nb > coarse * 0.5
 	end
-	if pr.hits == coarse and pr.hmax - pr.hmin < 0.03 and pr.ndev < 0.001 then return "flat", (pr.hmin + pr.hmax) * 0.5 end
+	if pr.hits == coarse and pr.hmax - pr.hmin < 0.03 and pr.ndev < 0.001 then
+		p.fixedBed=not p.dynamicBed and not p.groundEnts
+		return "flat", (pr.hmin + pr.hmax) * 0.5
+	end
 	return "more"
 end
 local function ProbeRest(p, tEnd)
@@ -566,68 +642,89 @@ local function UploadProbe(p)
 		end end
 		return c > 0 and s / c or 0, pr.blk[k] and S.BLOCKED_MASK or 0, 0, 0   -- (1.26.6) open void = 0, as the shaders expect
 	end
-	local quads = {}
-	for y = 0, M - 1 do
-		for x = 0, M - 1 do
-			local c = { { val(x, y) }, { val(x + 1, y) }, { val(x + 1, y + 1) }, { val(x, y + 1) } }
-			quads[#quads + 1] = { x * cell, y * cell, (x + 1) * cell, (y + 1) * cell, function(ci) return c[ci] end }
+	local cache=S.bedGrid
+	if not cache or cache.M~=M then
+		cache={ M=M, nodes={}, quads={} }
+		S.bedGrid=cache
+		for i=0,(M+1)*(M+1)-1 do cache.nodes[i]={} end
+		for y=0,M-1 do
+			for x=0,M-1 do
+				local k=y*(M+1)+x
+				local a=cache.nodes
+				local c={a[k],a[k+1],a[k+M+2],a[k+M+1]}
+				cache.quads[#cache.quads+1]={ x*cell,y*cell,(x+1)*cell,(y+1)*cell,function(ci) return c[ci] end }
+			end
+		end
+	end
+	for y=0,M do
+		for x=0,M do
+			local v=cache.nodes[y*(M+1)+x]
+			v[1],v[2],v[3],v[4]=val(x,y)
 		end
 	end
 	render.PushRenderTarget(p.slot.bed)
 	render.SetMaterial(GPU.Blit())
-	GPU.Quads(R, R, quads)
+	GPU.Quads(R,R,cache.quads)
 	render.PopRenderTarget()
 	CoarseFrom(p, pr.h, M, true)
 end
 
+local fineRuns, finePrev, fineQuads, finePool={},{},{},{}
 local function UploadFine(p, fh, fu, fv)
 	local R = S.BEDRES
-	local quads = {}
-	local function same(a, b)
+	local quads=fineQuads
+    local count=0
+    local function same(a, b)
 		local ha, hb = fh[a], fh[b]
 		if (ha == false) ~= (hb == false) then return false end
 		if ha == false then return fu[a] == fu[b] end
 		return math.abs(ha - hb) < 0.01 and math.abs(fu[a] - fu[b]) < 0.02 and math.abs(fv[a] - fv[b]) < 0.02
 	end
-	local prevSig, open = nil, {}
-	for y = 0, R - 1 do
-		local runs = {}
-		local x = 0
-		while x < R do
-			local k0 = y * R + x
-			local x1 = x + 1
-			while x1 < R and same(k0, y * R + x1) do x1 = x1 + 1 end
-			runs[#runs + 1] = { x, x1, k0 }
-			x = x1
-		end
-		local extend = prevSig and #prevSig == #runs
-		if extend then
-			for i, r in ipairs(runs) do
-				local q = prevSig[i]
-				if q[1] ~= r[1] or q[2] ~= r[2] or not same(q[3], r[3]) then extend = false break end
-			end
-		end
-		if extend then
-			for _, q in ipairs(open) do q[4] = y + 1 end
-		else
-			for _, r in ipairs(runs) do
-				local k = r[3]
-				local h = fh[k]
-				local pay = h == false and { 0, fu[k] == 1 and S.BLOCKED_MASK or 0, 0, 0 } or { h, 1, fu[k], fv[k] }
-				local q = { r[1], y, r[2], y + 1, pay }
-				quads[#quads + 1] = q
-			end
-			open = {}
-			for i = #quads - #runs + 1, #quads do open[#open + 1] = quads[i] end
-			prevSig = runs
-		end
-	end
-	render.PushRenderTarget(p.slot.bed)
+	local runs,prev,nprev=fineRuns,finePrev,0
+    local hmin,hmax=math.huge,-math.huge
+    for y=0,R-1 do
+        local n,x,base=0,0,y*R
+        while x<R do
+            local k=base+x
+            local x1=x+1
+            while x1<R and same(k,base+x1) do x1=x1+1 end
+            n=n+1
+            runs[n]=k
+            x=x1
+        end
+        local extend=n==nprev
+        if extend then
+            for i=1,n do
+                if prev[i]%R~=runs[i]%R or not same(prev[i],runs[i]) then extend=false break end
+            end
+        end
+        if extend then
+            for i=count-n+1,count do quads[i][4]=y+1 end
+        else
+            for i=1,n do
+                local k=runs[i]
+                local h=fh[k]
+                count=count+1
+                local q=finePool[count]
+                if not q then q={0,0,0,0,{0,0,0,0}} finePool[count]=q end
+                local pay=q[5]
+                q[1],q[2],q[3],q[4]=k-base,y,i<n and (runs[i+1]-base) or R,y+1
+                if h==false then
+                    pay[1],pay[2],pay[3],pay[4]=0,fu[k]==1 and S.BLOCKED_MASK or 0,0,0
+                else
+                    pay[1],pay[2],pay[3],pay[4]=h,1,fu[k],fv[k]
+                end
+                quads[count]=q
+            end
+            prev,runs,nprev=runs,prev,n
+        end
+    end
+    for i=#quads,count+1,-1 do quads[i]=nil end
+    render.PushRenderTarget(p.slot.bed)
 	render.SetMaterial(GPU.Blit())
 	GPU.Quads(R, R, quads)
 	render.PopRenderTarget()
 	CoarseFrom(p, fh, R, false)
-	local hmin, hmax = math.huge, -math.huge
 	for k = 0, R * R - 1 do
 		local h = fh[k]
 		if h then
@@ -698,7 +795,7 @@ local function FinishProbe(p)
 	if kind == "fine" then
 		-- Under pressure, skip the 16,384-trace 128x128 fine bed job: the 33x33 UploadProbe bed is already uploaded
 		if not (G.Gov and (G.Gov.p or 0) > 0.55) then
-			S.bedJobs[p.key] = { p = p, fine = true, k = 0, fh = {}, fu = {}, fv = {}, ents = p.groundEnts or {} }
+			S.bedJobs[p.key] = takeFine(p)
 		end
 		p.relief = true
 		p.meshKind = "relief"
@@ -743,6 +840,7 @@ local function RunBedJobs(tEnd)
 		if SysTime() > tEnd then break end
 		local p = job.p
 		if S.patches[key] ~= p or not p.slot then
+			releaseFine(job)
 			S.bedJobs[key] = nil
 		elseif job.probe then
 			BedFilterFor(p)
@@ -770,6 +868,7 @@ local function RunBedJobs(tEnd)
 				S.bedJobs[key] = nil
 				p.groundEnts = next(job.ents) and job.ents or nil
 				local _, hmin, hmax = UploadFine(p, fh, fu, fv)
+				releaseFine(job)
 				if hmax >= hmin and hmax - hmin < 0.05 then
 					p.relief, p.meshKind, p.bedH0 = false, "quad", (hmin + hmax) * 0.5
 				else
@@ -786,16 +885,30 @@ S.RunBedJobs = RunBedJobs
 
 local WHITE = "vgui/white"
 local function BumpUV(p, pos)
-	local m = p.bmap
+	local m = p.bmap or p.channelMap
 	if not m then return 0, 0 end
 	return pos:Dot(m.s) + m.so, pos:Dot(m.t) + m.to
 end
 
+-- Only the force bake uses the substrate family. A narrow bright line
+-- can be mortar on masonry, while woven or loose media absorb it locally.
+local floorFamilies={
+    wood=1, brick=2, stone=2, carpet=3, cloth=3, grass=3, snow=3,
+    sand=3, soil=3, paper=3, gravel=3, metal=4, grate=4, glass=4, ice=4
+}
+local function UsableMap(t)
+    if not t or t:IsError() then return false end
+    -- Several LightmappedGeneric materials return a non-nil ITexture
+    -- named "error" even when the VMT has no bump entry.
+    local name=string.lower(t:GetName() or "")
+    return name~="" and name~="error" and name~="__error" and
+        name~="debug/debugempty" and name~="debug/debugerror"
+end
 local function ForceBake(p)
 	local s = p.slot
 	local g = -(GetConVarNumber("sv_gravity") or 600) * G.UNITS_TO_CM
 	local texCm = S.PATCH_UNITS / s.res * G.UNITS_TO_CM
-	GPU.SetC(s.pforce, 0, 0, 0, g, G.cv.unevenness:GetFloat())
+	-- Bake on the same axis basis used for the optical pass.
 	local P = S.PATCH_UNITS
 	local o, U, V, n = p.origin, p.U, p.V, p.N
 	local kind = (G.cv.surfbump:GetBool() and p.bumpTex and p.bmap) and p.bumpKind or 0
@@ -809,7 +922,32 @@ local function ForceBake(p)
 	local strength = math.Clamp(G.SurfaceMatValue(mid, "relief") / 0.9, 0.15, 1)
 	GPU.SetC(s.pforce, 2, p.i * s.res, p.j * s.res, s.res, kind > 0 and (kind + 0.99 * strength) or 0)
 	-- (Arma pools v15) the surface's roughness: the Arma ground relief and pinning scale with it (pforce_ps30, GHMPB_ARMA_BED)
-	GPU.SetC(s.pforce, 4, (p.surf and p.surf.rough) or 0.5, 1, 0, 0)
+	local tx, ty = 0, 0
+	if kind > 0 then
+		tx, ty = 1 / math.max(p.bumpTex:Width(), 1), 1 / math.max(p.bumpTex:Height(), 1)
+		if string.find(string.lower(p.bumpTex:GetName()), "gdx12n/", 1, true) then tx = -tx end
+	end
+	-- Only the infrequent bed bake samples the actual mapped base.
+	-- Keep the previous bed when the normal-map switch is off.
+	local wick = G.cv.surfbump:GetBool() and G.cv.wicking:GetFloat() or 0
+	local tex = wick > 0 and p.channelMap and p.channelTex
+	local b,m = p.bmap,p.channelMap
+	if tex and b and m and ((b.s-m.s):LengthSqr()+(b.t-m.t):LengthSqr()>1e-10
+			or math.abs(b.so-m.so)+math.abs(b.to-m.to)>1e-5) then tex = nil end
+	s.pforce:SetTexture("$texture2", tex or WHITE)
+	-- The four-sampler helper binds c0..c3 only. Gravity is always vertical.
+	-- Encode the remaster flag in the sign and the power-of-two dimensions
+	-- in the whole part of y, leaving the fraction for material roughness.
+	local family=floorFamilies[p.surfName] or 0
+    if family==0 and p.surfName=="sealed" and string.find(string.lower(p.albedoTex or ""),"tile/",1,true) then family=2 end
+    local x = (tex and 4 or 0) + wick + 8*family
+	local dims = 0
+	if kind > 0 then
+		local function exponent(r) return math.Clamp(math.floor(.5-math.log(math.abs(r))/math.log(2)),0,15) end
+		dims = exponent(tx) + 16 * exponent(ty)
+	end
+	local roughness = math.Clamp((p.surf and p.surf.rough) or .5,0,1)
+	GPU.SetC(s.pforce,0,tx<0 and -(x+1) or x, dims+roughness*.99, g, G.cv.unevenness:GetFloat())
 	p.forceDirty = nil
 	render.PushRenderTarget(s.force)
 	render.Clear(0, 0, 0, 0)
@@ -938,6 +1076,20 @@ local function Sliver(pos, n, U, V)
 	return not ((on(U) or on(-U)) and (on(V) or on(-V)))
 end
 
+-- Source applies material transforms after BSP mappings. Build patch-local
+-- axes once. A texinfo record can be shared by numerous faces.
+local function MatrixUV(ti, mat, key)
+	local m = mat:GetMatrix(key)
+	if not m then return ti end
+	local a, b = m:GetField(1,1), m:GetField(1,2)
+	local c, d = m:GetField(2,1), m:GetField(2,2)
+	local ox, oy = m:GetField(1,4), m:GetField(2,4)
+	if not (math.abs(a*d-b*c) > 1e-8) then return ti end
+	if a==1 and d==1 and b==0 and c==0 and ox==0 and oy==0 then return ti end
+	return { s=ti.s*a + ti.t*b, t=ti.s*c + ti.t*d,
+		so=ti.so*a + ti.to*b + ox, to=ti.so*c + ti.to*d + oy }
+end
+
 function S.AssignBump(p)
 	if p.bumpDone then return end
 	local B = G.BspTex
@@ -952,10 +1104,17 @@ function S.AssignBump(p)
 	local kind = ((m:GetInt("$ssbump") or 0) ~= 0) and 2 or 1
 	-- another addon (gmod-dx12's remaster) may have a better normal map in the same UVs: (ITexture, kind)
 	local alt, altKind = hook.Run("GHMPB_SurfaceNormal", p.albedoTex, m)
-	if alt then bt, kind = alt, altKind or 1 end
-	if not bt or bt:IsError() then return end
+	if UsableMap(alt) then bt, kind = alt, altKind or 1 else alt=nil end
 	local ti = B.Lookup(p.center, p.N, p.albedoTex)
 	if not ti then G.DiagCount("patch: surface normal map - no face found") return end
+	local baseMap = MatrixUV(ti,m,"$basetexturetransform")
+	local baseTex = m:GetTexture("$basetexture")
+	if p.N.z > -.35 and UsableMap(baseTex) then
+		p.channelMap, p.channelTex = baseMap, baseTex
+		p.forceDirty = true
+	end
+	if not UsableMap(bt) then return end
+	ti = alt and baseMap or MatrixUV(ti,m,"$bumptransform")
 	p.bumpTex, p.bumpKind, p.bmap = bt, kind, ti
 	p.meshDirty = true
 	p.forceDirty = true
@@ -989,7 +1148,6 @@ function S.GetPatch(pos, normal, create, surfTex, surfKind)
 	if not G.cv.pools:GetBool() then return nil end
 	if not ref and Sliver(pos, n, U, V) then G.DiagCount("patch: face too narrow (sliver)") S.emptyCells[key] = CurTime() + 8 return nil end
 	G.DiagCount("patch: created")
-	if Count() >= G.Budget.Caps().patches then Evict() end
 	Shared()
 	local origin = n * dist + U * (i * P) + V * (j * P)
 	local slot = TakeSlot()
@@ -1008,6 +1166,7 @@ function S.GetPatch(pos, normal, create, surfTex, surfKind)
 	p.pendingBake = true
 	p.water = G.Water and G.Water.PatchWater(p) or nil
 	S.patches[key] = p
+	S.connectionsDirty=true
 	S.IndexAdd(p)
 	return p, key
 end
@@ -1081,8 +1240,12 @@ function S.PairCode(plane, fallback)
 	return pt.a + 8 * (pt.b or pt.a)
 end
 function S.FrothOK(p)
-	local ax, ay = S.PlaneGravity(p)
-	return ax * ax + ay * ay <= 40000
+	local gravity = GetConVarNumber("sv_gravity") or 600
+	if p.frothGravity ~= gravity then
+		local ax, ay = S.PlaneGravity(p)
+		p.frothAllowed, p.frothGravity = ax*ax + ay*ay <= 40000, gravity
+	end
+	return p.frothAllowed
 end
 -- (1.26.6) wetMul: fresh blood looks wetter (G.FreshWet); the shaders take a wetness of up to 3.1
 -- (1.26.9d) froth amount for the live layer (bubbles on fresh pools): floors and gentle slopes, new shader pack only
@@ -1118,6 +1281,42 @@ local function OnSurfAt(q, n, refP)
 	util.TraceLine(clipTr)
 	return clipOut.Hit and not clipOut.StartSolid and not clipOut.HitSky
 		and clipOut.HitNormal:Dot(n) > 0.75 and math.abs((clipOut.HitPos - refP):Dot(n)) < 1.25
+end
+
+-- A boot, paw or palm is a centered stamp. Its vector is an orientation,
+-- not a segment. A zero vector collapses both sole coordinates in stamp_ps30
+-- and paints every pixel inside the circular early-out radius.
+local function PrintSpace(pos, n, axis, extent)
+	if OnSurfAt(pos + axis * extent, n, pos) then return extent end
+	local lo, hi = 0, extent
+	for i = 1, 3 do
+		local mid = (lo + hi) * 0.5
+		if OnSurfAt(pos + axis * mid, n, pos) then lo = mid else hi = mid end
+	end
+	return lo
+end
+
+function S.ClipPrint(pos, n, vel, r, volume, variant)
+	if not pos or not n or not r or r < 0.05 or not vel then return nil end
+	local forward = vel - n * vel:Dot(n)
+	local mag = forward:Length()
+	-- An invalid foot pose is preferable to skip for one tick.
+	if not (mag > 0.0001 and mag < math.huge) then return nil end
+	forward = forward * (1 / mag)
+	local side = n:Cross(forward)
+	local toe = PrintSpace(pos, n, forward, r)
+	local heel = PrintSpace(pos, n, -forward, r)
+	local half = (toe + heel) * 0.5
+	if half < r * 0.45 then return nil end
+	local center = pos + forward * ((toe - heel) * 0.5)
+	local aspect = math.abs(variant or 1) == 1 and 0.39 or 0.68
+	local left = PrintSpace(center, n, side, half * aspect)
+	local right = PrintSpace(center, n, -side, half * aspect)
+	local size = math.min(half, (left + right) * 0.5 / aspect)
+	if size < r * 0.45 then return nil end
+	center = center + side * ((left - right) * 0.5)
+	-- Scale volume with contact area. Cropping a print must not cause pooling.
+	return center, forward, size, (volume or 0) * (size / r) ^ 2
 end
 
 function S.ClipStroke(pos, n, vel, r)
@@ -1277,6 +1476,61 @@ function S.AgeMemory()
 	return math.max(G.CoagTime and G.CoagTime() or 180, 30)
 end
 
+-- Local travelling normals for the enhanced world layer. Events have no
+-- volume of their own. Keep the simulation's mass/colour grid authoritative.
+function S.PoolDisturb(p,pos,energy,feed)
+    if not p or not p.N or p.N.z<=.45 or energy<=0 or not G.cv.surfaceenh:GetBool() then return end
+    if G.cv.ripples:GetFloat()<=0 or not S.EnhancedReady() then return end
+    local now=CurTime()
+    local size=S.PATCH_UNITS
+    local u,v=pos:Dot(p.U)/size-p.i,pos:Dot(p.V)/size-p.j
+    local viscosity=math.Clamp(G.cv.viscosity:GetFloat(),.3,5)
+    local speed=(feed and 108 or 141)/math.sqrt(.6+.4*viscosity)
+    local duration=(feed and .89 or 1.18)/math.sqrt(.74+.26*viscosity)
+    local reach=(duration*speed+32)/(size*G.UNITS_TO_CM*10)
+    local minI,maxI=(u<reach and -1 or 0),(u>1-reach and 1 or 0)
+    local minJ,maxJ=(v<reach and -1 or 0),(v>1-reach and 1 or 0)
+    for di=minI,maxI do
+        for dj=minJ,maxJ do
+            local q=(di==0 and dj==0) and p or S.patches[p.plane.."|"..(p.i+di).."|"..(p.j+dj)]
+            if q then
+                local list=q.poolWaves or {}
+                local x,y=u-di,v-dj
+                local skip=false
+                local slot,weak=1,math.huge
+                for n=1,3 do
+                    local e=list[n]
+                    if e then
+                        local age=now-e.t
+                        -- Coalesce repeated feed stamps without resetting the moving crest.
+                        if (x-e.x)^2+(y-e.y)^2 < (.95/size)^2 and age<(feed and .238 or .065) and energy<=e.k*1.35 then skip=true break end
+                        local weight=e.k*math.max(0,1-age/e.life)^2
+                        if weight<weak then slot,weak=n,weight end
+                    else slot,weak=n,0 break end
+                end
+                if not skip and weak<energy then
+                    list[slot]={x=x,y=y,t=now,k=energy,life=duration,speed=speed}
+                    q.poolWaves=list
+                    q.waveEnd=math.max(q.waveEnd or 0,now+duration)
+                    q.nrmDirty=true
+                end
+            end
+        end
+    end
+end
+
+function S.WaveRow(e,now,strength)
+    if e and strength>0 then
+        local age=now-e.t
+        local t=age/e.life
+        if t>=0 and t<1 then
+            local gain=math.min(1,age*22)*(1-t)^2
+            return e.x,e.y,age*e.speed,(.5*e.k*strength/(.62+e.k*strength))*gain
+        end
+    end
+    return 0,0,0,0
+end
+
 function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, tr, oxy, btype, extra)
 	if not G.cv.enable:GetBool() or not G.cv.pools:GetBool() then G.DiagCount("world: impact ignored (ghmpb_pools / ghmpb_enable off)") return false end
 	if tr and IsValid(tr.Entity) and not tr.Entity:IsWorld() and not S.IsGround(tr.Entity) then
@@ -1287,13 +1541,18 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 				{ oxy = oxy, btype = btype, K = extra and extra.K, flags = extra and extra.flags, spines = extra and extra.spines })
 		end
 	end
-	if (kind == 3 or kind == 5 or kind == 7) and pos and normal then
+	if kind == 5 and math.abs(spin or 1) ~= 3 then
+		pos, vel, radiusU, volume = S.ClipPrint(pos, normal, vel, radiusU, volume, spin)
+		if not pos then return false end
+	elseif (kind == 3 or kind == 5 or kind == 7) and pos and normal then
 		pos, vel, radiusU = S.ClipStroke(pos, normal, vel, radiusU)
 	end
 	if (kind or 0) == 1 and normal and normal.z > 0.45 and not (extra and extra.seepStep) and ((radiusU or 0) > 0.90 or (volume or 0) > 200) then
-		S.SeepPool(pos, normal, (volume or 0) * 0.94, math.Clamp((radiusU or 1) * 0.45, 0.48, 1.25), tr, oxy, btype, vel)
-		radiusU = math.Clamp((radiusU or 0.5) * 0.22, 0.22, 0.38)
-		volume = math.min((volume or 0) * 0.06, 28)
+        -- Feed the exact remainder. The previous 28-unit cap lost part of large pours.
+        local initial = math.min((volume or 0)*.06, 28)
+        S.SeepPool(pos,normal,(volume or 0)-initial,math.Clamp((radiusU or 1)*.45,.48,1.25),tr,oxy,btype,vel)
+        radiusU = math.Clamp((radiusU or .5)*.22,.22,.38)
+        volume = initial
 	end
 	if (kind or 0) == 0 and vel and normal and normal.z > 0.85 and (volume or 0) >= 2 and not (extra and extra.noWave) then
 		S.DripWave(pos, normal, vel, volume)
@@ -1342,7 +1601,20 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 	-- (2.1.3) Same-frame spatial coalescing (matching cl_entities.lua): merge nearby pending splats/pours on the same patch
 	-- so high-rate buckshot & dripping corpses don't trigger hundreds of redundant WetAdd/Runs/GPU stamp passes per frame.
 	local k0 = kind or 0
-	if (k0 == 0 or k0 == 1) and pos and #p.impacts > 0 then
+    local flowFront = k0==1 and extra and extra.seepStep and (stretch or 1)>1
+    if p.hasBlood and not (extra and extra.noWave) then
+        if k0==1 and (volume or 0)>=8 then
+            local gain=math.Clamp(math.sqrt(volume/450)*.090,.028,.16)
+            S.PoolDisturb(p,pos,gain*(flowFront and .66 or 1),true)
+        elseif k0==0 and vel and (volume or 0)>=2 then
+            local vn=math.max(0,-vel:Dot(p.N))
+            if vn>28 then
+                S.PoolDisturb(p,pos,math.Clamp(.23*math.sqrt(volume/30)*vn/145,.028,.44),false)
+            end
+        end
+    end
+    -- Keep travelling and stationary deposits separate within one simulation step.
+    if not flowFront and (k0 == 0 or k0 == 1) and pos and #p.impacts > 0 then
 		local list = p.impacts
 		local nI = #list
 		local govP = G.Gov and (G.Gov.p or 0) or 0
@@ -1353,7 +1625,7 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 		local rCap = k0 == 1 and 2.6 or 1.4
 		for idx = nI, math.max(1, nI - 7), -1 do
 			local im = list[idx]
-			if im.rx and im.kind == k0 and im.bt == bt0 then
+			if im.rx and im.kind == k0 and im.bt == bt0 and not im.flowFront then
 				local dx, dy, dz = im.rx - px, im.ry - py, im.rz - pz
 				local rr = mr + 0.45 * math.min(im.radius or 0, radiusU or 0)
 				if dx * dx + dy * dy + dz * dz < rr * rr then
@@ -1395,6 +1667,10 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 	local resEff
 	if k0 == 1 then
 		resEff = math.Clamp(residue or 0.02, 0, 0.12)
+	elseif k0 == 3 and normal and normal.z > 0.7 then
+		-- Wet contact transfer should age with the pool, like a fresh drop.
+		-- Keep the stronger residue on vertical streaks and leave wipes alone.
+		resEff = math.Clamp(residue or 0.25, 0, 0.45) * 0.1
 	elseif k0 == 3 or k0 == 4 or k0 == 5 or k0 == 7 then
 		resEff = residue or 0.25
 	elseif k0 == 0 then
@@ -1418,7 +1694,10 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 	-- landed in 1 to 5 cm and had to run out from there, and the fine squares (1.5 mm on Ultra) carry blood out more slowly
 	-- per second than Arma's 1.7 cm cells: GMod's pools grew slower and stood deeper round the wound. (A source stamp is a
 	-- Gaussian of radius R, Arma's cap a paraboloid of radius rc: R = rc / sqrt 3 spreads the blood the same way)
-	if G.ARMA_POOLS and k0 == 1 and normal and normal.z > 0.85 and (volume or 0) > 0 then
+	if flowFront then
+        -- A thick pour widens its leading edge. Avoid a fixed minimum diameter for fine branches.
+        radiusU=math.max(radiusU, math.min(1.75,math.sqrt(volume/(math.pi*2.35))/19.05))
+    elseif G.ARMA_POOLS and k0 == 1 and normal and normal.z > 0.85 and (volume or 0) > 0 then
 		local hp = 0.5 + 2.2 * math.Clamp(sf.pin or 0.5, 0, 1)
 		radiusU = math.max(radiusU or 0, math.Clamp(math.sqrt(volume / (math.pi * hp)), 25, 100) / 19.05 * 0.577)
 	end
@@ -1442,7 +1721,7 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 			pp.ageVol = math.min(w0 + volume, 1e7)
 			pp.ageT = now
 		end
-		pp.wetUntil = math.max(pp.wetUntil, now + G.DryTime() / G.DryMult(pp.surfName) * 1.4 + 5)
+		S.emptyAt=nil pp.wetUntil = math.max(pp.wetUntil, now + G.DryTime() / G.DryMult(pp.surfName) * 1.4 + 5)
 		-- (1.26.9c) the patch's oxygenation is the volume-weighted mix of the blood that came in (blood that came in long ago
 		-- counts less): the settled layer of a pool fed by two bodies, or by an arterial and a venous wound, keeps a mixed red,
 		-- not the colour of whatever landed last
@@ -1471,7 +1750,7 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 			local im = rec
 			if not im or im.normal ~= pp.N or im.alt ~= ppAlt or not oxy then
 				im = { wpos = pos, normal = pp.N, vel = vel, radius = radiusU, volume = volume,
-					kind = k0, spin = spin or 0, stretch = stretch or 1, residue = resEff, seed = seed,
+					kind = k0, flowFront = flowFront, spin = spin or 0, stretch = (k0 == 1 and not flowFront) and 1 or (stretch or 1), residue = resEff, seed = seed,
 					spines = extra and extra.spines, K = splK, flags = extra and extra.flags, alt = ppAlt,
 					oxy = oxy or pp.oxy, rx = pos and pos.x, ry = pos and pos.y, rz = pos and pos.z, bt = btype or 0 }
 				if not rec then rec = im end
@@ -1484,7 +1763,7 @@ function S.Impact(pos, normal, vel, radiusU, volume, kind, spin, stretch, residu
 	local reach
 	if kind == 1 then
 		local poolR = math.sqrt((p.vol or 0) / (math.pi * 2.0)) / 19.05 + 2
-		reach = math.min(math.max(radiusU * 2.6 + 0.5, poolR), S.PATCH_UNITS * 0.9)
+		reach = math.min(math.max(radiusU * 2.6 * (flowFront and math.sqrt(stretch) or 1) + 0.5, poolR), S.PATCH_UNITS * 0.9)
 	elseif kind == 6 then reach = math.min(radiusU + 0.5, S.PATCH_UNITS * 0.9)
 	elseif (kind or 0) >= 3 then reach = math.min(radiusU * 1.4 + vel:Length() + 0.5, S.PATCH_UNITS * 0.9)
 	else reach = SplatReach(radiusU, vel, p.N, stretch) end
@@ -1524,7 +1803,15 @@ function S.SeepPool(pos, normal, volume, targetR, tr, oxy, btype, vel)
 		local s = S.seepList[i]
 		if s.n:Dot(normal) > 0.9 and s.pos:DistToSqr(pos) < 16 and s.btype == (btype or 0) then
 			local rem = math.max(s.vol - s.emitted, 0) + volume
-			s.vol = rem
+			-- Keep the committed position of each front on a refill.
+            if s.fronts and #s.fronts==0 then s.fronts=nil end
+            if s.fronts then
+                for _,f in ipairs(s.fronts) do
+                    f.run=math.min(s.branch and 42 or 24,math.max(f.run,f.travel+math.sqrt(volume)*.016))
+                end
+            end
+            if oxy then s.oxy=(s.oxy*(rem-volume)+oxy*volume)/rem end
+            s.vol = rem
 			s.emitted = 0
 			s.t0 = now - math.min(now - s.t0, 0.35)
 			s.dur = math.Clamp(1.35 + math.sqrt(rem) * 0.020, 1.35, 4.2)
@@ -1551,7 +1838,162 @@ function S.SeepPool(pos, normal, volume, targetR, tr, oxy, btype, vel)
 	}
 end
 
-local SEEP_EXTRA = { seepStep = true }
+-- Pools feed a central patch and up to three travelling fronts. They all stamp the
+-- same fluid grid so a confluence has one depth, one normal and one wet edge.
+local function newFront(s, dir, length, phase, thin)
+    return {pos=s.pos,axis=dir,side=s.n:Cross(dir),run=length,
+        phase=phase,thin=thin,travel=0,stopped=false}
+end
+
+local function prepareFronts(s)
+    if s.fronts then return end
+    s.fronts={}
+    if s.n.z < .88 or s.vol < 2100 or not s.tr or not s.tr.HitWorld then return end
+    local sf=G.Surface[G.SurfaceKindOf(s.tr)] or G.Surface.sealed
+    if sf.drain and sf.drain>0 then return end
+    local n=s.n
+    local seed=(s.pos.x*.146 + s.pos.y*.285 + s.pos.z*.19) % (2*math.pi)
+    local down=n*n.z-Vector(0,0,1)
+    local along=s.vel-n*n:Dot(s.vel)
+    local t=Vector(math.cos(seed),math.sin(seed),0)
+    t=(t-n*n:Dot(t)):GetNormalized()
+    local speed=along:Length()
+    local inertia=math.Clamp(speed/90,0,1)
+    local dir=(t*(1-.83*inertia)+along:GetNormalized()*inertia+down*5):GetNormalized()
+    if dir:LengthSqr()<.8 then dir=t end
+    local grip=math.Clamp(sf.pin or .5,0,1)
+    local span=math.Clamp(math.sqrt(s.vol/(math.pi*1.35))/19.05,1,13)
+    local run=math.min(24,span*(1.55+.72*inertia+down:Length()*1.65)*(1.12-.33*grip))
+    local lean=math.sin(seed*3.13)
+    local side=n:Cross(dir)
+    -- A backward branch on level ground turns across the fall on an incline.
+    local fork=(dir*(-.73+.24*lean)+side*(lean<0 and -.58 or .58)+down*3.1):GetNormalized()
+    -- A low-volume stream with substantial momentum makes a narrow runnel.
+    s.slender=s.vol<18000 and speed>57
+    if s.slender then run=math.min(15,run*1.72) end
+    -- On hard floors leave a thread of liquid behind an advancing lobe.
+    -- A later fork starts at the same moving position, so it stays connected.
+    local strength=G.cv.branching:GetFloat()
+    local kind=G.SurfaceKindOf(s.tr)
+    if strength>0 and s.vol>=6700 and n.z>.94 and
+        (kind=="concrete" or kind=="sealed" or kind=="stone" or kind=="brick"
+         or kind=="metal" or kind=="glass" or kind=="wood" or kind=="plaster") then
+        local k=math.min(1,math.sqrt(s.vol/42000))*strength
+        s.branch=k
+        local length=math.min(38,run*(1+1.18*k)+k*3.1)
+        s.fronts[1]=newFront(s,dir,length,seed,s.slender)
+        if s.vol>=13500 and not s.slender and fork:LengthSqr()>.8 then
+            local spread=.49+.14*math.cos(seed*2.7)
+            s.fronts[2]=newFront(s,fork,length*spread,seed+3.4,true)
+        end
+        return
+    end
+    s.fronts[1]=newFront(s,dir,run,seed,s.slender)
+    if s.vol>=8500 and not s.slender and fork:LengthSqr()>.8 then
+        s.fronts[2]=newFront(s,fork,run*(.79+.16*math.cos(seed*2.7)),seed+3.4,true)
+    end
+end
+
+local function advanceFront(s,f,progress)
+    if f.stopped then return end
+    -- Limit the distance per update even at low frame rates. Follow the floor
+    -- and pin to walls, gaps and ledges instead of bridging disconnected faces.
+    local stepMax=f.thin and .76 or 1.16
+    if s.branch then stepMax=f.thin and 1.22 or 1.58 end
+    local delta=math.min(progress*f.run-f.travel,stepMax)
+    if delta<.015 then return end
+    local x=f.travel
+    local bend=.47*math.sin(f.phase+.52*x)+.16*math.cos(.99*x-1.6*f.phase)
+    if s.branch then
+        bend=bend+math.min(1,s.branch)*(.54*math.sin(f.phase*2+.24*x)+.12*math.sin(x*1.57-f.phase))
+    end
+    local dir=(f.axis+f.side*bend):GetNormalized()
+    local target=f.pos+dir*delta
+    local up=s.n*.34
+    local wall=util.TraceLine({start=f.pos+up,endpos=target+up,mask=MASK_SOLID_BRUSHONLY})
+    if wall.Hit or wall.StartSolid then f.stopped=true return end
+    local ground=util.TraceLine({start=target+up,endpos=target-up,mask=MASK_SOLID_BRUSHONLY})
+    if not ground.HitWorld or ground.HitSky or ground.StartSolid or ground.HitNormal:Dot(s.n)<.994
+        or math.abs((ground.HitPos-target):Dot(s.n))>.105 then f.stopped=true return end
+    local mid=(f.pos+ground.HitPos)*.5
+    f.pos=ground.HitPos
+    f.travel=x+delta
+    return mid,dir,delta
+end
+
+local SEEP_EXTRA={seepStep=true,_seep=true}
+local function feedPool(s,dVol,u,rCur,pressure)
+    prepareFronts(s)
+    local left=dVol
+    local frontCount=#s.fronts
+    if frontCount>0 and pressure<.95 then
+        -- A thick moving head narrows as supply falls. A less well fed branch
+        -- leaves a slender, meandering trace. Unused portions stay at the source.
+        local fill=math.Clamp(s.emitted/s.vol,0,1)
+        local prog=.34*u+.66*fill
+        local limit=(pressure>.54 and 1 or frontCount)
+        if s.branch and pressure<.38 and frontCount==2 and s.vol>=36000 then
+            local main=s.fronts[1]
+            if not main.stopped and main.travel>main.run*.32 then
+                local lateral=math.cos(main.phase*1.49)>0 and 1 or -1
+                local fork=newFront(s,(main.axis*.52+main.side*lateral):GetNormalized(),
+                    main.run*(.29+.06*math.sin(main.phase)),main.phase+1.8,true)
+                fork.pos=Vector(main.pos)
+                fork.born=prog
+                s.fronts[3]=fork
+            end
+        end
+        for j=1,limit do
+            local f=s.fronts[j]
+            local start=(f.thin and not s.slender) and .105 or .035
+            if f.born then start=f.born end
+            local phase=math.Clamp((prog-start)/math.max(.001,1-start),0,1)
+            if s.branch then
+                -- Retain liquid at the tip during the last part of the pour.
+                phase=math.min(1,phase*1.28)
+            end
+            local pos,dir,step=advanceFront(s,f,phase)
+            if pos then
+                local wave=math.sin(.93*f.travel+f.phase)
+                local share=(s.slender and .36 or (f.thin and .062 or (.40+.066*wave))) * math.min(phase*7,1)
+                if s.branch then
+                    local swell=.5+.5*math.sin(f.phase+.49*f.travel)
+                    local bulb=math.Clamp((phase-.68)/.25,0,1)
+                    local weight=j==1 and (.255+.22*swell+.12*bulb) or
+                        (j==2 and (.069+.067*swell+.06*bulb) or (.048+.054*swell+.043*bulb))
+                    share=share+(weight-share)*math.min(1,s.branch)
+                end
+                local amount=math.min(left,dVol*share)
+                if amount>.15 then
+                    local taper=1-.43*phase^2
+                    local width=math.Clamp((f.thin and .225 or .52)*taper*(1+.19*wave),.19,.82)
+                    if s.branch then
+                        local swell=(.5+.5*math.sin(.49*f.travel+f.phase))^2
+                        local lobe=math.max(swell,math.Clamp((phase-.68)/.25,0,1))
+                        local desired=f.thin and (.18+.25*lobe) or (.25+.73*lobe)
+                        width=width+(desired-width)*math.min(1,s.branch)
+                    end
+                    local major=math.max(width*1.42,step*.86+.15)
+                    local radius=math.sqrt(width*major)
+                    local stretch=math.Clamp(major/width,1.08,4.4)
+                    local ok=S.Impact(pos,s.n,dir*(6+10*(1-phase)),radius,amount,1,0,stretch,.018,
+                        s.tr,s.oxy,s.btype,SEEP_EXTRA)
+                    if ok then left=left-amount end
+                end
+            elseif s.branch and phase>=1 and not f.stopped and f.travel>=f.run-.03 then
+                local amount=math.min(left,dVol*(j==1 and .40 or .12))
+                if amount>.15 and S.Impact(f.pos,s.n,vector_origin,f.thin and .48 or .85,amount,1,0,1.08,.018,
+                        s.tr,s.oxy,s.btype,SEEP_EXTRA) then left=left-amount end
+            end
+        end
+    end
+    if left>0 then
+        local push=s.vel*.12
+        S.Impact(s.pos,s.n,push,rCur,left,1,0,1,.02,s.tr,s.oxy,s.btype,SEEP_EXTRA)
+    end
+end
+
+
 function S.StepSeep(now)
 	if #S.seepList == 0 then return end
 	local U = G.U
@@ -1566,21 +2008,12 @@ function S.StepSeep(now)
 			local w = math.max(6 * u * (1 - u), 0.18)
 			local dVol = math.min(s.vol - s.emitted, s.vol * (dt / s.dur) * w)
 			if u >= 1 then dVol = s.vol - s.emitted end
-			if dVol > 0.2 then
+			if dVol > 0 then
 				s.emitted = s.emitted + dVol
 				local rCur = s.r0 + (s.rMax - s.r0) * (u ^ 0.65)
-				local ang = math.random() * 6.2831853
-				local t1 = math.abs(s.n.z) < 0.9 and Vector(0, 0, 1):Cross(s.n) or Vector(1, 0, 0):Cross(s.n)
-				t1:Normalize()
-				local t2 = s.n:Cross(t1)
-				local rdir = t1 * math.cos(ang) + t2 * math.sin(ang)
-				local jit = rdir * (rCur * 0.18 * math.random())
-				local push = rdir * (8 + 14 * (1 - u)) + s.vel * 0.15
-				SEEP_EXTRA.btype = s.btype
-				SEEP_EXTRA.oxy = s.oxy
-				S.Impact(s.pos + jit, s.n, push, rCur, dVol, 1, 0, 1, 0.02, s.tr, s.oxy, s.btype, SEEP_EXTRA)
+				feedPool(s,dVol,u,rCur,govP)
 			end
-			if s.emitted >= s.vol - 0.5 or u >= 1 then
+			if s.emitted >= s.vol - .00001 or u >= 1 then
 				table.remove(S.seepList, i)
 			end
 		end
@@ -1604,7 +2037,7 @@ function S.Element(pos, R, op, k, path, vol, btype)
 					volume = vol or 0, kind = 4, spin = op, stretch = math.Clamp(k, 0, 1), residue = 0, seed = seed,
 					alt = alt, oxy = p.oxy }
 				if op ~= 13 and op ~= 14 then p.touched = now end
-				p.wetUntil = math.max(p.wetUntil, now + 6)
+				S.emptyAt=nil p.wetUntil = math.max(p.wetUntil, now + 6)
 				n = n + 1
 			end
 		end
@@ -1633,7 +2066,9 @@ end
 function S.WellWave(pos, k)
 	local m = G.cv.ripples and G.cv.ripples:GetFloat() or 1
 	if m <= 0 or not (G.NewShaders and G.NewShaders()) then return end
-	S.Element(pos, 3.5, 13, math.Clamp(k * m, 0.003, 0.04))
+	local p=FindPatch(pos,Vector(0,0,1))
+    if p and p.hasBlood then S.PoolDisturb(p,pos,math.Clamp(k*11,.065,.37),false) end
+    S.Element(pos, 3.5, 13, math.Clamp(k * m, 0.003, 0.04))
 end
 
 -- (2.1.0) Check whether live wet blood exists at pos/normal (used by cl_footprints.lua for stepping/smudging inside pools)
@@ -1680,7 +2115,7 @@ local function QueueDentOnNear(pos, n, reach, rec)
 										p.dentUntil = now + 20
 										p.touched = now
 										p.bakeNow = nil
-										p.wetUntil = math.max(p.wetUntil or 0, now + 12)
+										S.emptyAt=nil p.wetUntil = math.max(p.wetUntil or 0, now + 12)
 										hits = hits + 1
 										if (p.vol or 0) > maxVol then maxVol = p.vol or 0 end
 									end
@@ -1743,7 +2178,8 @@ function S.DragDent(pos, normal, seg, R, speed)
 		side = 0, weight = math.Clamp(0.68 + (speed or 0) / 140, 0.68, 1.35), seed = math.random(), isDrag = true,
 	}
 	local hits = QueueDentOnNear(pos, n, rad * 1.65 + segLen + 1.0, rec)
-	return hits > 0
+	if hits>0 then S.PoolDisturb(FindPatch(pos,n),pos,math.Clamp((speed or 0)*.002,.08,.28),true) end
+    return hits > 0
 end
 
 local cornerW = { 0, 0, 0, 1 }
@@ -1774,7 +2210,7 @@ local function FlushDentStamps(p)
 			return cornerW
 		end, { nx, ny, nz, 0 })
 		render.PopRenderTarget()
-		p.dentCur = dDst
+		p.dentCur, p.wroteDent = dDst, true
 	end
 	p.hasDent = true
 	p.dentUntil = CurTime() + 20
@@ -1802,13 +2238,14 @@ local function StepDent(p, dt, now)
 	GPU.SetC(dentMat, 2, isFloor, dryHint, 0, 0)
 	render.PushRenderTarget(s.dent[dDst])
 	render.SetMaterial(dentMat)
-	GPU.FullQuad(s.res, s.res)
+	GPU.SimQuad(s.res)
 	render.PopRenderTarget()
-	p.dentCur = dDst
+	p.dentCur, p.wroteDent = dDst, true
 	p.nrmDirty = true
 end
 
 local coneHalf = math.rad(60)
+local cc, ss = math.cos(coneHalf + .05), math.sin(coneHalf + .05)
 local function UpdateCone()
 	local fov = 90
 	local vs = render.GetViewSetup and render.GetViewSetup()
@@ -1817,6 +2254,7 @@ local function UpdateCone()
 	local th = math.tan(math.rad(math.Clamp(fov, 10, 170)) * 0.5) * aspect / (4 / 3)
 	local tv = th / aspect
 	coneHalf = math.atan(math.sqrt(th * th + tv * tv))
+	cc, ss = math.cos(coneHalf + .05), math.sin(coneHalf + .05)
 end
 local PATCH_R = 32
 local ex, ey, ez, fx, fy, fz = 0, 0, 0, 1, 0, 0
@@ -1832,12 +2270,10 @@ end
 local function InView(p)
 	if not p.cx then Nums(p) end
 	local dx, dy, dz = p.cx - ex, p.cy - ey, p.cz - ez
-	local d = math.sqrt(dx * dx + dy * dy + dz * dz)
-	if d > 5000 or dx * p.nx + dy * p.ny + dz * p.nz >= 0 then return false end
-	if d < PATCH_R * 1.5 then return true end
-	local c = (dx * fx + dy * fy + dz * fz) / d
-	if c > 1 then c = 1 elseif c < -1 then c = -1 end
-	return math.acos(c) < coneHalf + math.asin(PATCH_R / d) + 0.05
+	local d2 = dx*dx + dy*dy + dz*dz
+	if d2 > 5000*5000 or dx*p.nx + dy*p.ny + dz*p.nz >= 0 then return false end
+	if d2 < PATCH_R*PATCH_R*2.25 then return true end
+	return dx*fx + dy*fy + dz*fz > cc * math.sqrt(d2 - PATCH_R*PATCH_R) - ss * PATCH_R
 end
 S.InView = function(p, eye, fwd) SetEye(eye, fwd) return InView(p) end
 
@@ -1850,31 +2286,67 @@ function S.UpdateFluidNormals(p, ndepth, now)
 	ndepth = ndepth or (G.cv.normaldepth:GetFloat() * (G.ThickPools() and G.THICK_POOLS_RELIEF or 1))
 	now = now or CurTime()
 	local kind = (G.cv.surfbump:GetBool() and p.bumpTex and p.bmap) and p.bumpKind or 0
-	local bu0, bv0 = BumpUV(p, p.origin)
-	local bu1, bv1 = BumpUV(p, p.origin + p.U * P)
-	local bu2, bv2 = BumpUV(p, p.origin + p.V * P)
+	local mapping = p.bmap or p.channelMap
+	if p.nrmMap ~= mapping or not p.nrmUV then
+		local bu0, bv0 = BumpUV(p, p.origin)
+		local bu1, bv1 = BumpUV(p, p.origin + p.U * P)
+		local bu2, bv2 = BumpUV(p, p.origin + p.V * P)
+		p.nrmUV = { bu0, bv0, bu1 - bu0, bu2 - bu0, bv1 - bv0, bv2 - bv0 }
+		p.nrmMap = mapping
+	end
+	local uv = p.nrmUV
 	local matId = S.MatId(p.surfName)
 	local physMid = G.SurfaceMatId[p.surfName or "sealed"] or 0
 	local porosity = G.SurfaceMatValue(physMid, "porosity")
 	local dryRough = G.SurfaceMatValue(physMid, "dryRough")
 	local gAge = now - (p.groupBorn or p.bornT or p.touched or now)
 	local poolLook = math.Clamp(G.cv.poollook:GetFloat(), 0, 2) * (G.FreshWet and G.FreshWet(gAge) or 1)
-	fluidNrmMat:SetTexture("$basetexture", s.st[p.cur])
-	fluidNrmMat:SetTexture("$texture1", s.aux[p.cur])
-	fluidNrmMat:SetTexture("$texture2", s.bed)
-	fluidNrmMat:SetTexture("$texture3", kind > 0 and p.bumpTex or WHITE)
-	fluidNrmMat:SetTexture("$texture4", s.dent[p.dentCur or 1])
-	fluidNrmMat:SetTexture("$texture5", s.force)
+    local normalShader=fluidNrmMat
+    local bump=kind>0 and p.bumpTex or WHITE
+    local dent=s.dent[p.dentCur or 1]
+    if not GPU.isDX11 then
+        local pass=s.normalPass
+        if not pass then pass={} s.normalPass=pass end
+        local k=p.cur
+        local mat=pass[k]
+        if not mat then
+            mat=GPU.Mat("wfnrm_"..s.id.."_"..s.res.."_"..k,"clip_vs30","fluidnrm_ps30",{
+                ["$basetexture"]=s.st[k]:GetName(), ["$texture1"]=s.aux[k]:GetName(),
+                ["$texture2"]=s.bed:GetName(), ["$texture4"]=dent:GetName(),
+                ["$texture5"]=s.force:GetName(), ["$texture6"]=GPU.MatTable():GetName(), ["$tcsize0"]=4},true)
+            pass[k]=mat
+        end
+        if pass[k+2]~=bump then mat:SetTexture("$texture3",bump) pass[k+2]=bump end
+        if pass[k+4]~=dent then mat:SetTexture("$texture4",dent) pass[k+4]=dent end
+        normalShader=mat
+    else
+        normalShader:SetTexture("$basetexture",s.st[p.cur])
+        normalShader:SetTexture("$texture1",s.aux[p.cur])
+        normalShader:SetTexture("$texture2",s.bed)
+        normalShader:SetTexture("$texture3",bump)
+        normalShader:SetTexture("$texture4",dent)
+        normalShader:SetTexture("$texture5",s.force)
+    end
 	local mt = GPU.MatTable()
-	if GPU.texCache[fluidNrmMat] ~= mt then GPU.texCache[fluidNrmMat] = mt fluidNrmMat:SetTexture("$texture6", mt) end
-	GPU.SetC(fluidNrmMat, 0, 1 / s.res, texCm, ndepth, now)
-	GPU.SetC(fluidNrmMat, 1, bu0, bv0, kind, matId)
-	GPU.SetC(fluidNrmMat, 2, bu1 - bu0, bu2 - bu0, bv1 - bv0, bv2 - bv0)
-	GPU.SetC(fluidNrmMat, 3, p.surf.rough or 0.4, p.surf.fabric or 0, porosity, dryRough)
-	GPU.SetC(fluidNrmMat, 4, GPU.atlasOn and 1 or 0, poolLook, p.i, p.j)
+	if GPU.texCache[normalShader] ~= mt then GPU.texCache[normalShader] = mt normalShader:SetTexture("$texture6", mt) end
+	GPU.SetC(normalShader, 0, 1 / s.res, texCm, ndepth, now)
+	GPU.SetC(normalShader, 1, uv[1], uv[2], kind, matId)
+	GPU.SetC(normalShader, 2, uv[3], uv[4], uv[5], uv[6])
+	GPU.SetC(normalShader, 3, p.surf.rough or 0.4, p.surf.fabric or 0, porosity, dryRough)
+	local waves=p.poolWaves
+    local strength=G.cv.ripples:GetFloat()
+    if waves and (now>=p.waveEnd or strength<=0) then
+        p.poolWaves,p.waveEnd=nil,nil
+        waves=nil
+    end
+    local ax,ay,az,aw=S.WaveRow(waves and waves[1],now,strength)
+    local bx,by,bz,bw=S.WaveRow(waves and waves[2],now,strength)
+    local cx,cy,cz,cw=S.WaveRow(waves and waves[3],now,strength)
+    GPU.SetRowsN(normalShader, "$viewprojmat", 0, poolLook, p.i, p.j,
+        ax,ay,az,aw, bx,by,bz,bw, cx,cy,cz,cw)
 	render.PushRenderTarget(s.nrm)
-	render.SetMaterial(fluidNrmMat)
-	GPU.FullQuad(s.res, s.res)
+	render.SetMaterial(normalShader)
+	GPU.SimQuad(s.res)
 	render.PopRenderTarget()
 	p.nrmDirty = false
 	p.nrmBuilt = true
@@ -1884,48 +2356,129 @@ function S.UpdateFluidNormals(p, ndepth, now)
 	G.Prof.Count("world aux texels (M)", (s.res * s.res) / 1e6)
 end
 
--- (2.1.3) Run dynamic fluid normal updates in PostRender only for patches actually drawn with 2-pass surfbase/surfcoat
--- (skips completely when TwoPassDist() == 0, scales cadence with governor pressure, and caps to 4 patches/frame)
+-- Keep a small close-up film budget when scene cost alone drives the
+-- governor to zero. A busy fight or a heavy blood frame still sheds it.
+-- Resolve once per frame for simulation, normals and the optical draw.
+local filmFrame, filmRadius, filmCooldown = nil, nil, 0
+local function FilmRange()
+	local frame = FrameNumber()
+	if filmFrame == frame then return filmRadius end
+	filmFrame = frame
+	filmRadius = (G.Gov and G.Gov.TwoPassDist) and G.Gov.TwoPassDist() or 750
+	if filmRadius > 0 then return filmRadius end
+	local cost = G.Prof and G.Prof.avg and G.Prof.avg["=total"] or 0
+	if cost > 3.5 or (G.Battle and (G.Battle.level or 0) >= 2) or Count() > 8 then
+		filmCooldown = RealTime()+1.25
+		return 0
+	end
+	if RealTime()<filmCooldown then return 0 end
+	filmRadius = 118
+	return filmRadius
+end
+
 function S.UpdateVisibleNormals(now)
 	if not G.cv.enable:GetBool() or not (G.cv.surfaceenh and G.cv.surfaceenh:GetBool()) or not S.EnhancedReady() then return end
 	if next(S.patches) == nil then return end
-	local twoPassDist = (G.Gov and G.Gov.TwoPassDist) and G.Gov.TwoPassDist() or 750
+	local twoPassDist = FilmRange()
 	if twoPassDist <= 0 then return end
 	Shared()
 	if not fluidNrmMat then return end
 	now = now or CurTime()
 	local govP = G.Gov and (G.Gov.p or 0) or 0
 	local nrmIv = 0.07 + 0.13 * govP
+	local maxNormalJobs = twoPassDist <= 118 and 2 or 4
 	local normalDepth = G.cv.normaldepth:GetFloat() * (G.ThickPools() and G.THICK_POOLS_RELIEF or 1)
 	UpdateCone()
 	SetEye(EyePos(), EyeAngles():Forward())
 	local maxD2 = twoPassDist * twoPassDist
-	local updated = 0
-	for _, p in pairs(S.patches) do
-		if p.hasBlood and not p.pendingBake and p.slot and p.slot.nrm then
-			if not p.cx then Nums(p) end
-			local dx, dy, dz = p.cx - ex, p.cy - ey, p.cz - ez
-			local d2 = dx * dx + dy * dy + dz * dz
-			if d2 <= maxD2 and InView(p) then
-				local mustBuild = not p.nrmBuilt
-				local changed = mustBuild or p.nrmDirty or (p.stepN or 0) ~= (p.lastNrmStepN or -1) or p.nrmNDepth ~= normalDepth
-				if changed and (mustBuild or (now - (p.lastNrmT or -1)) >= nrmIv) then
-					if not p.bumpDone then S.AssignBump(p) end
-					S.UpdateFluidNormals(p, normalDepth, now)
-					updated = updated + 1
-					if updated >= 4 then break end
-				end
-			end
-		end
-	end
+	-- Take the four most overdue targets. A busy patch must not starve
+    -- its neighbours, especially when a wave crosses a tile border.
+    local due=S.normalDue or {}
+    S.normalDue=due
+    for _,p in pairs(S.patches) do
+        if p.hasBlood and not p.pendingBake and p.slot and p.slot.nrm then
+            if not p.cx then Nums(p) end
+            local dx,dy,dz=p.cx-ex,p.cy-ey,p.cz-ez
+            local d2=dx*dx+dy*dy+dz*dz
+            if d2<=maxD2 and InView(p) then
+                local urgent=p.poolWaves and d2<360*360
+                local interval=urgent and (.013+.047*govP) or nrmIv
+                local age=now-(p.lastNrmT or -1)
+                local changed=p.poolWaves or p.nrmDirty or (p.stepN or 0)~=(p.lastNrmStepN or -1) or p.nrmNDepth~=normalDepth
+                if not p.nrmBuilt or (changed and age>=interval) then
+                    p.normalRank=not p.nrmBuilt and 1000 or (age/interval)
+                    local idx=1
+                    while idx<=4 and due[idx] and due[idx].normalRank>=p.normalRank do idx=idx+1 end
+                    if idx<=maxNormalJobs then
+                        for z=maxNormalJobs,idx+1,-1 do due[z]=due[z-1] end
+                        due[idx]=p
+                    end
+                end
+            end
+        end
+    end
+    for z=1,4 do
+        local p=due[z]
+        due[z]=nil
+        if p then S.UpdateFluidNormals(p,normalDepth,now) end
+    end
 end
 
+local stampPatch
+local stampNormal={0,0,0,0}
+local function StampVertex(ci,u,v)
+	local p=stampPatch
+	local a,b=u*S.PATCH_UNITS,v*S.PATCH_UNITS
+	cornerW[1]=p.gox+p.gux*a+p.gvx*b
+	cornerW[2]=p.goy+p.guy*a+p.gvy*b
+	cornerW[3]=p.goz+p.guz*a+p.gvz*b
+	return cornerW
+end
+local function StampBounds(p,list,first,count,size)
+    if GPU.isDX11 or G.ShaderPrefix~="ghmpbc22_" or not render.SetScissorRect then return end
+    local W=S.PATCH_UNITS
+    local x0,y0,x1,y1=W,W,0,0
+    for i=first,first+count-1 do
+        local im=list[i]
+        local r=math.max(.01,im.radius)*1.003
+        local k=im.kind or 0
+        local v,n=im.vel,im.normal
+        local reach
+        if k==6 then
+            reach=r
+        elseif k==3 or k==4 or k==5 then
+            reach=r*1.4+v:Length()*1.003
+        elseif k==0 or k==1 or k==2 then
+            local speed=v:Length()
+            local extension=10
+            if speed>=1 and n:LengthSqr()>.5 then
+                local sin=math.Clamp(math.abs(v:Dot(n))/(speed*n:Length())-.012,.12,1)
+                extension=math.min(10,math.min(8,1/sin)*math.max(1,(im.stretch or 1)*1.003))
+            end
+            reach=r*(2.6*extension+5)
+        else return end
+        -- Pad for half precision impact data and two neighbouring pixel pairs.
+        local margin=reach+1+(math.abs(im.px)+math.abs(im.py)+math.abs(im.pz))*.002+4*W/size
+        local u=im.px*p.gux+im.py*p.guy+im.pz*p.guz
+        local v=im.px*p.gvx+im.py*p.gvy+im.pz*p.gvz
+        if not (margin<W and u==u and v==v) then return end
+        x0,y0=math.min(x0,u-margin),math.min(y0,v-margin)
+        x1,y1=math.max(x1,u+margin),math.max(y1,v+margin)
+        if x0<=0 and y0<=0 and x1>=W and y1>=W then return end
+    end
+    local scale=size/W
+    x0,y0=math.max(0,floor(x0*scale)),math.max(0,floor(y0*scale))
+    x1,y1=math.min(size,math.ceil(x1*scale)),math.min(size,math.ceil(y1*scale))
+    if x1>x0 and y1>y0 and (x1-x0)*(y1-y0)<size*size*.86 then return x0,y0,x1,y1 end
+end
+
+local impactLists={{},{},{}}
 local function StampPass(p)
 	local all = p.impacts
 	if #all == 0 then return end
-	p.impacts = {}
 	local o = p.origin
-	local list, elist, flist = {}, nil, nil
+	local list,elist,flist=impactLists[1],impactLists[3],impactLists[2]
+    if #list+#elist+#flist>0 then for _,a in ipairs(impactLists) do for i=#a,1,-1 do a[i]=nil end end end
 	-- (1.26.9d) froth: only the impacts flagged as carrying air (coughed blood, the frothy part of a wound's seep) are
 	-- stamped with a froth amount, in a pass of their own; spray and plain pours bring none (no pale dotted rims)
 	local fAmt = S.FrothAmt(p)
@@ -1936,21 +2489,18 @@ local function StampPass(p)
 		local rx, ry, rz = w.x - p.gox, w.y - p.goy, w.z - p.goz
 		local dn = rx * nx + ry * ny + rz * nz
 		im.px, im.py, im.pz = rx - nx * dn, ry - ny * dn, rz - nz * dn
-		if im.kind == 4 and (im.spin or 0) >= 10 then elist = elist or {} elist[#elist + 1] = im
-		elseif fAmt > 0 and (im.flags or 0) >= 1 and (im.kind or 0) <= 1 then flist = flist or {} flist[#flist + 1] = im
+		if im.kind == 4 and (im.spin or 0) >= 10 then elist[#elist + 1] = im
+		elseif fAmt > 0 and (im.flags or 0) >= 1 and (im.kind or 0) <= 1 then flist[#flist + 1] = im
 		else list[#list + 1] = im end
 	end
 	local s = p.slot
 	local P = S.PATCH_UNITS
 	local U, V, n = p.U, p.V, p.N
 	local first = 1
-	local groups = {}
-	if #list > 0 then groups[#groups + 1] = { list, stampMat, 0 } end
-	if flist then groups[#groups + 1] = { flist, stampMat, fAmt } end
-	if elist then groups[#groups + 1] = { elist, elemMat, 0 } end
-	for _, gr in ipairs(groups) do
-		local mat, frothC
-		list, mat, frothC, first = gr[1], gr[2], gr[3], 1
+    for group=1,3 do
+        list,first=impactLists[group],1
+        local mat=group==3 and elemMat or stampMat
+        local frothC=group==2 and fAmt or 0
 		while first <= #list do
 			local cnt = math.min(GPU.IMPACT_COLS, #list - first + 1)
 			GPU.UploadImpacts(list, first, cnt)
@@ -1958,18 +2508,25 @@ local function StampPass(p)
 			GPU.SetC(mat, 1, 1 / GPU.IMPACT_COLS, 1 / 4, CurTime(), 1)
 			GPU.SetC(mat, 2, 1, -2, frothC, 0)
 			GPU.SetC(mat, 3, p.surf.rough or 0.4, p.surf.fabric or 0, 1 / s.res, 1)
-			mat:SetTexture("$texture1", s.st[3 - p.cur])
+            local prior=s.st[3-p.cur]
+            if GPU.texCache[mat]~=prior then
+                mat:SetTexture("$texture1",prior)
+                GPU.texCache[mat]=prior
+            end
 			render.PushRenderTarget(s.st[p.cur])
 			render.SetRenderTargetEx(1, s.aux[p.cur])
 			render.SetRenderTargetEx(2, s.ac[p.cur])
 			render.SetRenderTargetEx(3, s.ex[p.cur])
 			render.SetMaterial(mat)
 			GPU.Additive(true)
-			GPU.FullQuad(s.res, s.res, function(ci, u, v)
-				local a, b = u * P, v * P
-				cornerW[1], cornerW[2], cornerW[3] = p.gox + p.gux * a + p.gvx * b, p.goy + p.guy * a + p.gvy * b, p.goz + p.guz * a + p.gvz * b
-				return cornerW
-			end, { nx, ny, nz, 0 })
+			stampPatch=p
+			stampNormal[1],stampNormal[2],stampNormal[3]=nx,ny,nz
+			local x0,y0,x1,y1
+            if mat==stampMat then x0,y0,x1,y1=StampBounds(p,list,first,cnt,s.res) end
+            if x0 then render.SetScissorRect(x0,y0,x1,y1,true) end
+            GPU.FullQuad(s.res,s.res,StampVertex,stampNormal)
+            if x0 then render.SetScissorRect(0,0,0,0,false) end
+			stampPatch=nil
 			GPU.Additive(false)
 			render.SetRenderTargetEx(3, nil)
 			render.SetRenderTargetEx(2, nil)
@@ -1977,7 +2534,9 @@ local function StampPass(p)
 			render.PopRenderTarget()
 			first = first + cnt
 		end
+        for i=#list,1,-1 do list[i]=nil end
 	end
+	for i=#all,1,-1 do all[i]=nil end
 	p.hasBlood = true
 	p.nrmDirty = true
 	p.acDirty = true
@@ -2023,10 +2582,34 @@ local function Remap(p, q)
 	return m0, m1
 end
 
+-- Scratch is indexed by the order of this step only. Rebuild connectivity and
+-- all wetness/visibility decisions every step, even when reusing the slots.
+local stepList, stepGroups = {}, {}
+local function GroupRoot(g)
+	local r = g
+	while r.parent ~= r do r = r.parent end
+	while g.parent ~= r do local n = g.parent g.parent = r g = n end
+	return r
+end
+
+-- Neighbour samplers are owned exclusively by the two simulation materials
+-- per variant. Track the actual source texture, never just the patch/slot id.
+local simBindings = setmetatable({}, { __mode = "k" })
+local remapTemp = {}
+local function BindNeighbour(mat, bound, k, name, tex)
+	if not rawequal(bound[k], tex) then
+		mat:SetTexture(name, tex)
+		bound[k] = tex
+	end
+end
+
 function S.StepAll(dt, now)
+    if S.emptyAt==now and now~=nil and not S.ageDirty then return 0 end
 	S.stepId = S.stepId + 1
 	local id = S.stepId
-	local act = {}
+	local act = stepList
+	-- Also recover from an interrupted simulation step without keeping old patches.
+	for i = #act, 1, -1 do act[i] = nil end
 	for _, p in pairs(S.patches) do
 		if not p.pendingBake and not p.bakeNow and p.hasBlood and now < p.wetUntil then
 			p.stepMark = id
@@ -2035,6 +2618,7 @@ function S.StepAll(dt, now)
 	end
 	local n0 = #act
 	if n0 == 0 then
+        S.emptyAt=now
 		G.Prof.Count("world patch steps", 0)
 		return 0
 	end
@@ -2050,8 +2634,7 @@ function S.StepAll(dt, now)
 					local tp = S.planeTypes[kp]
 					S.planeTypes[kq] = { a = tp.a, b = tp.b, va = 0, vb = 0 }
 				end
-				q.hasBlood = true
-				S.ageDirty = true
+				if not q.hasBlood then q.hasBlood=true S.ageDirty=true end
 				act[#act + 1] = q
 			end
 		end
@@ -2063,89 +2646,108 @@ function S.StepAll(dt, now)
 	-- as much as the fresh one. A group always steps together (the blood crossing between its squares still adds up), its
 	-- squares share one step count (the levelling's alternate steps match across their borders), and no step is longer
 	-- than 0.15 s, as before.
-	local grp, own = {}, {}
-	for k, p in ipairs(act) do grp[p] = p if k <= n0 then own[p] = true end end
-	local function root(p)
-		local r = p
-		while grp[r] ~= r do r = grp[r] end
-		while grp[p] ~= r do local nx = grp[p] grp[p] = r p = nx end
-		return r
-	end
-	for _, p in ipairs(act) do
-		for m = 1, 4 do
+	local count=#act
+    local rebuild=S.stepTopologyN~=count
+    S.stepTopologyN=count
+    for i=1,count do
+        local g=stepGroups[i]
+        if not g then g={} stepGroups[i]=g end
+        local p=act[i]
+        local res=p.slot.res
+        if not p.key or g.key~=p.key or g.res~=res then
+            g.key,g.res=p.key,res
+            rebuild=true
+        end
+        g.touched,g.lag,g.n,g.vol,g.vis,g.dt=nil,0,0,0,false,nil
+        p.simIndex=i
+    end
+    if rebuild then
+        for i=1,count do stepGroups[i].parent=stepGroups[i] end
+        for i = 1, count do
+		local p = act[i]
+		for m = 2, 4, 2 do
 			local q = S.patches[NbKey(p, m)]
-			if q and grp[q] and q.slot.res == p.slot.res then
-				local a, b = root(p), root(q)
-				if a ~= b then grp[a] = b end
+			if q and q.stepMark == id and act[q.simIndex] == q and q.slot.res == p.slot.res then
+				local a, b = GroupRoot(stepGroups[i]), GroupRoot(stepGroups[q.simIndex])
+				if a ~= b then a.parent = b end
 			end
 		end
 	end
-	UpdateCone()
+		for i=1,count do stepGroups[i].parent=GroupRoot(stepGroups[i]) end
+	end
+    UpdateCone()
 	SetEye(EyePos(), EyeAngles():Forward())
 	local farD2 = 1400 * 1400
-	local gNew, gLag, gN, gVis, gVol = {}, {}, {}, {}, {}
-	for _, p in ipairs(act) do
-		local r = root(p)
-		if own[p] and (gNew[r] or -1e9) < p.touched then gNew[r] = p.touched end
-		gLag[r] = math.max(gLag[r] or 0, p.simLag or 0)
-		gN[r] = math.max(gN[r] or 0, p.simN or 0)
-		if (p.vol or 0) > (gVol[r] or 0) then gVol[r] = p.vol or 0 end
-		if not gVis[r] then
+	for i = 1, count do
+		local p, r = act[i], stepGroups[i].parent
+		if i <= n0 and (r.touched or -1e9) < p.touched then r.touched = p.touched end
+		r.lag = math.max(r.lag, p.simLag or 0)
+		r.n = math.max(r.n, p.simN or 0)
+		if (p.vol or 0) > r.vol then r.vol = p.vol end
+		if not r.vis then
 			if not p.cx then Nums(p) end
 			local dx, dy, dz = p.cx - ex, p.cy - ey, p.cz - ez
 			if dx * dx + dy * dy + dz * dz <= farD2 and InView(p) then
-				gVis[r] = true
+				r.vis = true
 			end
 		end
 	end
 	local kMax = math.max(math.floor(0.15 / dt + 1e-3), 1)
 	local govP = G.Gov and (G.Gov.p or 0) or 0
 	local govK = govP > 0.25 and (1 + math.floor(govP * 3 + 0.5)) or 1
-	local gRun, gDt = {}, {}
-	for r, lag in pairs(gLag) do
-		local quiet = now - (gNew[r] or now)
-		local k = quiet > 120 and 6 or quiet > 60 and 4 or quiet > 30 and 3 or quiet > 12 and 2 or 1
-		-- Scattered tiny splatter specks settle fast and do not need per-frame shallow-water integration
-		if (gVol[r] or 0) < 2000 and quiet > 1.2 then k = math.max(k, 4) end
-		if govK > k then k = govK end
-		if not gVis[r] then k = math.max(k, 4) end
-		k = math.min(k, kMax)
-		local acc = lag + dt
-		if acc >= dt * k - 1e-6 then gRun[r], gDt[r] = true, math.min(acc, 0.15) else gLag[r] = acc end
-	end
-	local run = {}
-	for _, p in ipairs(act) do
-		local r = root(p)
-		if gRun[r] then
-			p.simLag, p.simN, p.stepDt = 0, gN[r] + 1, gDt[r]
-			run[#run + 1] = p
-		else
-			p.simLag, p.simN = gLag[r], gN[r]
+	for i = 1, count do
+		local r = stepGroups[i]
+		if r.parent == r then
+			local quiet = now - (r.touched or now)
+			local k = quiet > 120 and 6 or quiet > 60 and 4 or quiet > 30 and 3 or quiet > 12 and 2 or 1
+			if r.vol < 2000 and quiet > 1.2 then k = math.max(k, 4) end
+			if govK > k then k = govK end
+			if not r.vis then k = math.max(k, 4) end
+			k = math.min(k, kMax)
+			local acc = r.lag + dt
+			if acc >= dt * k - 1e-6 then r.dt = math.min(acc, 0.15) else r.lag = acc end
 		end
 	end
-	for _, p in ipairs(act) do if not gRun[root(p)] then p.stepMark = nil end end
-	act = run
+	-- Compact in original order. All neighbour decisions precede any buffer swap.
+	local nr = 0
+	for i = 1, count do
+		local p, r = act[i], stepGroups[i].parent
+		if r.dt then
+			p.simLag, p.simN, p.stepDt = 0, r.n + 1, r.dt
+			nr = nr + 1
+			act[nr] = p
+		else
+			p.simLag, p.simN, p.stepMark = r.lag, r.n, nil
+		end
+	end
+	for i = count, nr + 1, -1 do act[i] = nil end
+	if nr == 0 then G.Prof.Count("world patch steps", 0) return 0 end
 	local g = GetConVarNumber("sv_gravity") or 600
-	for _, p in ipairs(act) do
+	local tNow=CurTime()
+	local batch=not GPU.isDX11 and render.SetRenderTarget and nr>1
+	local inView=false
+	for i, p in ipairs(act) do
 		local s = p.slot
 		local src, dst = p.cur, 3 - p.cur
 		if p.gravG ~= g then p.gravG = g p.grav = { 1, S.PlaneGravity(p) } end
 		local mat = (s.simF and -(p.grav[4] or 0) > 300) and s.simF[src] or s.sim[src]
 		local mask = 0
+		local bound = simBindings[mat]
+		if not bound then bound = {} simBindings[mat] = bound end
 		local rm = REMAP_ID
 		for k, nb in ipairs(NB) do
 			local nk = NbKey(p, k)
 			local q = S.patches[nk]
 			if q and q.stepMark == id and q.slot.res == s.res then
 				mask = mask + nb[3]
-				mat:SetTexture(nb[5], q.slot.ex[q.cur])
+				BindNeighbour(mat, bound, k, nb[5], q.slot.ex[q.cur])
 				local m0, m1 = Remap(p, q)
 				if m0 ~= 0 or m1 ~= 1 then
-					if rm == REMAP_ID then rm = { 0, 1, 0, 1, 0, 1, 0, 1 } end
+					if rm == REMAP_ID then rm = remapTemp for t = 1, 8 do rm[t] = REMAP_ID[t] end end
 					rm[k * 2 - 1], rm[k * 2] = m0, m1
 				end
 			else
-				mat:SetTexture(nb[5], "vgui/white")
+				BindNeighbour(mat, bound, k, nb[5], "vgui/white")
 				if not q and (S.solidCells[nk] or 0) > now then mask = mask + nb[3] * 16 end
 				-- (1.26.13) the patch beyond is there but not ready yet (its ground is still being measured, or it waits for video
 				-- memory): the blood is held at the border for now, as by a wall, instead of running off into nothing.
@@ -2158,22 +2760,30 @@ function S.StepAll(dt, now)
 		end
 		local ax, ay, an = p.grav[2], p.grav[3], p.grav[4]
 		-- (1.26.1) the age of the blood here sets how readily the ground drinks it (G.SoakRamp)
-		local tNow = CurTime()
 		p.soakT0 = p.soakT0 or p.firstT or tNow
 		GPU.SimParams(mat, p.surf, s.res, p.stepDt or dt, mask, -1, p.i * s.res, p.j * s.res, p.grav, p.simN % 2, p.water, p.el,
 			G.SoakRamp(p.surfName, tNow - p.soakT0), p.fedT and math.Clamp(1 - (tNow - p.fedT) / 6, 0, 1) or 0)
 		GPU.SetC(mat, 15, rm[1], rm[2], rm[3], rm[4])
 		GPU.SetC(mat, 16, rm[5], rm[6], rm[7], rm[8])
-		render.PushRenderTarget(s.st[dst])
-		render.SetRenderTargetEx(1, s.ac[dst])
-		render.SetRenderTargetEx(2, s.aux[dst])
-		render.SetRenderTargetEx(3, s.ex[dst])
+		if inView then
+			render.SetRenderTarget(s.st[dst])
+		else
+			render.PushRenderTarget(s.st[dst])
+		end
+		render.SetRenderTargetEx(1,s.ac[dst])
+		render.SetRenderTargetEx(2,s.aux[dst])
+		render.SetRenderTargetEx(3,s.ex[dst])
 		render.SetMaterial(mat)
-		GPU.FullQuad(s.res, s.res, { 0, 0, 0, 0 })
-		render.SetRenderTargetEx(3, nil)
-		render.SetRenderTargetEx(2, nil)
-		render.SetRenderTargetEx(1, nil)
-		render.PopRenderTarget()
+		local more=batch and i<nr and act[i+1].slot.res==s.res
+		if more and not inView then cam.Start2D() inView=true end
+		GPU.SimQuad(s.res,inView)
+		if not more then
+			if inView then cam.End2D() inView=false end
+			render.SetRenderTargetEx(3,nil)
+			render.SetRenderTargetEx(2,nil)
+			render.SetRenderTargetEx(1,nil)
+			render.PopRenderTarget()
+		end
 	end
 	local tex, auxTex = 0, 0
 	local soakOn = G.SoakMult() > 0
@@ -2213,12 +2823,13 @@ function S.StepAll(dt, now)
 	G.Prof.Count("world patch steps", #act)
 	G.Prof.Count("world texels stepped (M)", tex / 1e6)
 	if auxTex > 0 then G.Prof.Count("world aux texels (M)", auxTex / 1e6) end
-	return #act
+	for i = nr, 1, -1 do act[i] = nil end
+	return nr
 end
 
 local function NewAfter(p)
 	return { key = p.key, plane = p.plane, i = p.i, j = p.j, N = p.N, U = p.U, V = p.V, origin = p.origin, center = p.center,
-		flat = p.flat, cMax = p.cMax, cMin = p.cMin, relief = p.relief, bedH0 = p.bedH0, groundEnts = p.groundEnts,
+		fixedBed=p.fixedBed, flat = p.flat, cMax = p.cMax, cMin = p.cMin, relief = p.relief, bedH0 = p.bedH0, groundEnts = p.groundEnts,
 		meshKind = p.meshKind, cMid = p.cMid, cNrm = p.cNrm,
 		grid = nil, albedo = p.albedo, albedoTex = p.albedoTex, bumpTex = p.bumpTex, bumpKind = p.bumpKind, bmap = p.bmap, bumpDone = p.bumpDone,
 		surfName = p.surfName, surf = p.surf, oxy = p.oxy, btype = p.btype, aft = GPU.TakeAft(AftRes(), true), bakedAt = CurTime(), water = p.water,
@@ -2229,16 +2840,25 @@ end
 local function BakePatch(p)
 	if p.hasBlood then
 		local a = S.after[p.key]
+		if a and not p.fixedBed then a.fixedBed=nil end
 		local dryT = a and G.DryAge(a, G.DryMult(a.surfName)) or 0
 		if not a then
 			a = NewAfter(p)
 			a.meshes, p.meshes = p.meshes, nil
-			if a.meshes and a.meshes[0.07] then pcall(function() a.meshes[0.07]:Destroy() end) a.meshes[0.07] = nil end
+			if a.meshes and a.meshes[0.07] then
+				local m=a.meshes[0.07]
+				a.meshes[0.07]=nil
+				if not p.meshDirty and p.meshKind=="relief" and not p.flat and p.cMax and not a.meshes[0.035] then
+					a.meshes[0.035]=m
+				else
+					pcall(m.Destroy,m)
+				end
+			end
 			S.after[p.key] = a
 			S.IndexAdd(a)
 		end
 		GPU.BakeInto(a.aft, p.slot.st[p.cur], p.slot.aux[p.cur], p.slot.bed, dryT)
-		if p.slot.dent and a.aft.dentRt and GPU.BakeDentInto then
+		if p.wroteDent and p.slot.dent and a.aft.dentRt and GPU.BakeDentInto then
 			GPU.BakeDentInto(a.aft, p.slot.dent[p.dentCur or 1])
 		end
 		if p.dust and G.Dust then G.Dust.BakeWorld(p, a) end
@@ -2254,14 +2874,21 @@ local function BakePatch(p)
 		-- (1.26.9c) a wound's pool that ran over a patch border: the patches of the same plane next to the wound's patch show
 		-- its serum fringe too, so the fringe does not stop at the seam
 		local wp = p.woundPool
-		if not wp and p.plane and p.i and p.j then
-			for di = -1, 1 do
-				for dj = -1, 1 do
-					if not wp and (di ~= 0 or dj ~= 0) then
-						local k = p.plane .. "|" .. (p.i + di) .. "|" .. (p.j + dj)
-						local q = S.patches[k] or S.after[k]
-						if q and q.woundPool then wp = true end
+		if not wp and not a.woundPool and p.plane and p.i and p.j then
+			for i=1,4 do
+				local k=NbKey(p,i)
+				local q=S.patches[k] or S.after[k]
+				if q and q.woundPool then wp=true break end
+			end
+			if not wp then
+				for di=-1,1,2 do
+					local prefix=p.plane .. "|" .. (p.i+di) .. "|"
+					for dj=-1,1,2 do
+						local k=prefix..(p.j+dj)
+						local q=S.patches[k] or S.after[k]
+						if q and q.woundPool then wp=true break end
 					end
+					if wp then break end
 				end
 			end
 		end
@@ -2359,11 +2986,13 @@ function S.UpdateAgeGroups(now)
 	local settleT = G.PoolSettleTime and G.PoolSettleTime() or G.SettleTime()
 	if not S.ageDirty and S.groupSettle == settleT and now < (S.groupForceT or 0) then return end
 	S.ageDirty, S.groupSettle, S.groupForceT = false, settleT, now + 5
-	local list, idx = {}, {}
+	local scratch=S.ageScratch
+    if not scratch then scratch={{},{},{},{},{},{},{},{}} S.ageScratch=scratch end
+    local list,idx,parent,born,live,sw,sb,names=unpack(scratch)
 	for _, p in pairs(S.patches) do if p.hasBlood and p.center then list[#list + 1] = p end end
 	for _, a in pairs(S.after) do if a.center then list[#list + 1] = a end end
 	if #list == 0 then return end
-	local parent = {}
+
 	for i = 1, #list do parent[i] = i idx[list[i]] = i end
 	local function find(i)
 		while parent[i] ~= i do parent[i] = parent[parent[i]] i = parent[i] end
@@ -2376,7 +3005,7 @@ function S.UpdateAgeGroups(now)
 	-- (1.26.9b) live blood joins settled blood only when it is about as old (within a clotting time): fresh blood next to
 	-- (or on) blood from an earlier fight kept the old blood's age - it looked dull and old. Live squares among themselves
 	-- and settled ones among themselves still always age together (no seams across one pool)
-	local born, live = {}, {}
+
 	local joinT = S.AgeMemory()
 	for i = 1, #list do
 		local p = list[i]
@@ -2388,9 +3017,9 @@ function S.UpdateAgeGroups(now)
 		local p = list[i]
 		local px, py, pz = p.gx, p.gy, p.gz
 		local bi = born[i]
-		local cx, cy, cz = math.floor(px / CELL), math.floor(py / CELL), math.floor(pz / CELL)
+		local at = CKey(math.floor(px / CELL), math.floor(py / CELL), math.floor(pz / CELL))
 		for dx = -1, 1 do for dy = -1, 1 do for dz = -1, 1 do
-			local cl = cells[CKey(cx + dx, cy + dy, cz + dz)]
+			local cl = cells[at + dx * 4194304 + dy * 2048 + dz]
 			if cl then
 				for q in pairs(cl) do
 					local j = idx[q]
@@ -2405,7 +3034,7 @@ function S.UpdateAgeGroups(now)
 			end
 		end end end
 	end
-	local sw, sb = {}, {}
+
 	for i = 1, #list do
 		local p = list[i]
 		-- (the weights as they are now, S.AgeMemory)
@@ -2421,13 +3050,18 @@ function S.UpdateAgeGroups(now)
 	for i = 1, #list do
 		local r = find(i)
 		list[i].groupBorn = sb[r] / sw[r]
-		local gid = S.lightGen .. ":" .. r
+		local gid = names[r]
+		if not gid then gid = S.lightGen .. ":" .. r names[r] = gid end
 		local m = lg[gid]
 		if not m then m = {} lg[gid] = m end
 		m[#m + 1] = list[i]
 		list[i].lightGroup = gid
 	end
-	S.lightGroups = lg
+	for i=#list,1,-1 do
+        idx[list[i]]=nil
+        list[i],sw[i],sb[i],names[i]=nil,nil,nil,nil
+    end
+    S.lightGroups = lg
 	S.poolLight = {}
 end
 
@@ -2482,9 +3116,26 @@ end
 cvars.AddChangeCallback("ghmpb_floor_unevenness", function()
 	for _, p in pairs(S.patches) do p.forceDirty = true p.nrmDirty = true p.stepN = (p.stepN or 0) + 1 end
 end, "ghmpb_surfaces")
-cvars.AddChangeCallback("ghmpb_surfbump", function()
-	for _, p in pairs(S.patches) do p.forceDirty = true p.nrmDirty = true p.stepN = (p.stepN or 0) + 1 end
-end, "ghmpb_surfaces")
+local function InvalidateGroundNormals()
+	for _, group in ipairs({S.patches, S.after}) do
+		for _, p in pairs(group) do
+			p.nrmMap, p.nrmUV = nil, nil
+			p.wallBank,p.bankTried=nil,nil
+			p.bumpDone, p.bumpTex, p.bumpKind, p.bmap, p.channelMap, p.channelTex = nil, nil, nil, nil, nil, nil
+			p.meshDirty, p.forceDirty, p.nrmDirty = true, true, true
+			p.stepN = (p.stepN or 0) + 1
+			S.AssignBump(p)
+		end
+	end
+end
+cvars.AddChangeCallback("ghmpb_surface_normals", InvalidateGroundNormals, "ghmpb_surfaces")
+cvars.AddChangeCallback("ghmpb_wicking", function()
+	for _,p in pairs(S.patches) do
+		p.forceDirty, p.nrmDirty = true, true
+		p.stepN = (p.stepN or 0)+1
+	end
+end, "ghmpb_wick")
+cvars.AddChangeCallback("gmod_dx12_blood_remaster_normals", InvalidateGroundNormals, "ghmpb_surfaces")
 cvars.AddChangeCallback("ghmpb_poollook", function()
 	for _, p in pairs(S.patches) do p.nrmDirty = true p.stepN = (p.stepN or 0) + 1 end
 end, "ghmpb_surfaces")
@@ -2519,15 +3170,15 @@ function S.FlushPending()
 	local clip = render.EnableClipping(false)
 	local rt0 = render.GetRenderTarget()
 	local ok = pcall(function()
-		local bedsStarted = 0
-		local twoPassDist = (G.Gov and G.Gov.TwoPassDist) and G.Gov.TwoPassDist() or 750
+		local bedsStarted, full = 0, false
+		local twoPassDist = FilmRange()
 		local twoPassD2 = twoPassDist * twoPassDist
 		local enhOn = twoPassD2 > 0 and (G.cv.surfaceenh and G.cv.surfaceenh:GetBool()) and S.EnhancedReady() and fluidNrmMat ~= nil
 		for key, p in pairs(S.patches) do
 			local fresh = not p.hasBlood
-			if fresh and p.needSlot and #p.impacts > 0 then
+			if not full and fresh and p.needSlot and #p.impacts > 0 then
 				local s = TakeSlot()
-				if s then p.slot, p.needSlot = s, nil end
+				if s then p.slot, p.needSlot = s, nil else full = true end
 			end
 			if fresh and p.pendingBake and not p.needSlot and #p.impacts > 0 and bedsStarted < 2 then
 				bedsStarted = bedsStarted + 1
@@ -2561,20 +3212,21 @@ function S.FlushPending()
 	cam.End3D()
 end
 
+local function mark(tag)
+	local pf=S.prof
+	if not pf then return end
+	local t=SysTime()
+	local e=pf[tag] or {0,0}
+	pf[tag]=e
+	local dt=t-S.measureT
+	e[1]=e[1]+dt
+	if dt>e[2] then e[2]=dt end
+	S.measureT=t
+end
 function S.Update(frameDt)
 	if not G.cv.enable:GetBool() then return end
 	Shared()
-	local pf = S.prof
-	local tp = pf and SysTime()
-	local function mark(tag)
-		if not pf then return end
-		local t = SysTime()
-		local e = pf[tag] or { 0, 0 }
-		pf[tag] = e
-		e[1] = e[1] + (t - tp)
-		if t - tp > e[2] then e[2] = t - tp end
-		tp = t
-	end
+	if S.prof then S.measureT=SysTime() end
 	mark("albedo")
 	S.CheckGroundEnts()
 	mark("ground")
@@ -2587,11 +3239,14 @@ function S.Update(frameDt)
 			if s then p.slot, p.needSlot = s, nil
 			else
 				full = true
-				if #p.impacts > 0 then waiting = waiting + 1 end
+				if #p.impacts > 0 then
+					waiting = waiting + 1
+				elseif now - p.touched > 1 then
+					S.RemovePatch(p.key)
+				end
 			end
 		elseif p.bakeNow then evicting = evicting + 1 end
 	end
-	if waiting > evicting and not G.Budget.MayCreatePatch(PatchRes()) then Evict(1.5) end
 	mark("slots")
 	local tBed = SysTime() + S.BED_MS * (G.Gov and G.Gov.BedMul and G.Gov.BedMul() or 1) / 1000
 	local probes = 0
@@ -2648,30 +3303,27 @@ function S.Update(frameDt)
 		settleLong, settleShort = math.max(settleLong * m, 10), math.max(settleShort * m, 8)
 	end
 	local eyeP = EyePos()
-	local poolMark = {}
 	local function isPool(p)
-		local v = poolMark[p]
-		if v ~= nil then return v end
-		v = (p.vol or 0) >= 4000
+		local v = (p.vol or 0) >= 4000
 		if not v then
 			for _, nb in ipairs(NB) do
 				local q = Neighbour(p, nb)
 				if q and (q.vol or 0) >= 4000 then v = true break end
 			end
 		end
-		poolMark[p] = v
 		return v
 	end
 	local govP = G.Gov and (G.Gov.p or 0) or 0
-	if govP > 0.35 then
-		-- Under governor pressure, gracefully cap live GPU patches (40 quiet -> 16 under max load)
-		-- by baking the oldest/smallest non-pool splatter patches into static aftermath (zero blood lost!)
-		local liveN = Count()
+	local limit = G.Budget.Caps().patches
+	local excess = activeSlots - limit
+	if waiting > 0 and not G.Budget.MayCreatePatch(PatchRes()) then
+		excess = math.max(excess + waiting, waiting)
+	end
+	if excess > evicting then
+		RetirePatches(math.min(excess - evicting, 6), 0)
+	elseif govP > 0.35 and G.cv.aftermath:GetBool() then
 		local softCap = math.floor(40 - 24 * govP + 0.5)
-		if liveN > softCap then
-			local wantEvict = math.min(liveN - softCap, 4)
-			for _ = 1, wantEvict do Evict(1.8) end
-		end
+		RetirePatches(math.min(activeSlots - softCap - evicting, 4), 1.8)
 	end
 	local function settleOf(p)
 		local near = p.center:DistToSqr(eyeP) < 1600 * 1600
@@ -2693,25 +3345,30 @@ function S.Update(frameDt)
 	end
 	-- (2.0.0) Connected-component pool settling: a multi-patch pool settles together once every patch in the pool is quiet,
 	-- eliminating half-live / half-settled square boundaries inside a single pool.
-	local pGrp, gQuiet = {}, {}
-	local function pRoot(p)
-		local r = p
-		while pGrp[r] ~= r do r = pGrp[r] end
-		while pGrp[p] ~= r do local nx = pGrp[p] pGrp[p] = r p = nx end
-		return r
-	end
-	for _, p in pairs(S.patches) do pGrp[p] = p end
-	for _, p in pairs(S.patches) do
-		for _, nb in ipairs(NB) do
-			local q = Neighbour(p, nb)
-			if q and pGrp[q] then
-				local a, b = pRoot(p), pRoot(q)
-				if a ~= b then pGrp[a] = b end
+	local pGrp, gQuiet = S.settleLinks or {}, S.settleQuiet or {}
+	S.settleLinks, S.settleQuiet = pGrp, gQuiet
+	local refresh=S.connectionsDirty or not S.connected or S.connected~=S.patches
+	if refresh then
+		S.connected,S.connectionsDirty=S.patches,false
+		for p in pairs(pGrp) do pGrp[p]=nil end
+		local function find(p)
+			while pGrp[p]~=p do pGrp[p]=pGrp[pGrp[p]] p=pGrp[p] end
+			return p
+		end
+		for _,p in pairs(S.patches) do pGrp[p]=p end
+		for _,p in pairs(S.patches) do
+			for i=2,4,2 do
+				local q=S.patches[NbKey(p,i)]
+				if q then
+					local a,b=find(p),find(q)
+					if a~=b then pGrp[a]=b end
+				end
 			end
 		end
+		for p in pairs(pGrp) do pGrp[p]=find(p) end
 	end
 	for key, p in pairs(S.patches) do
-		local r = pRoot(p)
+		local r = pGrp[p]
 		if gQuiet[r] == nil then gQuiet[r] = true end
 		if p.pendingBake or S.bedJobs[key] or #p.impacts > 0 or (not p.bakeNow and now - p.touched <= settleOf(p)) then
 			gQuiet[r] = false
@@ -2719,11 +3376,12 @@ function S.Update(frameDt)
 	end
 	for key, p in pairs(S.patches) do
 		if baked >= 8 then break end
-		if not p.pendingBake and not p.bakeNow and not S.bedJobs[key] and #p.impacts == 0 and gQuiet[pRoot(p)] then
+		if not p.pendingBake and not p.bakeNow and not S.bedJobs[key] and #p.impacts == 0 and gQuiet[pGrp[p]] then
 			if aftermath then BakePatch(p) baked = baked + 1
 			elseif now > p.wetUntil + 60 then S.RemovePatch(key) end
 		end
 	end
+	for k in pairs(gQuiet) do gQuiet[k]=nil end
 	mark("bake")
 	if baked > 0 then S.TrimAftermath() end
 	mark("trim")
@@ -2744,8 +3402,7 @@ function S.Reduce(tiles)
 			GPU.SetC(mat, 2, 1, 1, 1, 0)
 			local x0, y0 = GPU.TileOrigin(#tiles)
 			render.SetMaterial(mat)
-			GPU.Quads(GPU.READBACK, GPU.READBACK, { { x0, y0, x0 + GPU.TILE, y0 + GPU.TILE,
-				function(ci) local c = ({ { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } })[ci] return { c[1], c[2], 0, 0 } end } })
+			GPU.ReduceTile(#tiles,x0,y0)
 			tiles[#tiles + 1] = { kind = "patch", p = p, key = key, x0 = x0, y0 = y0, volNorm = 2500 }
 		end
 	end
@@ -2922,6 +3579,26 @@ local function CornerAt(p, x, y)
 	return mx or 0, mn or 0
 end
 
+local reliefPos, reliefLow = {}, {}
+local smoothPos,smoothNormal,smoothUV,smoothV={},{},{},{}
+local function EmitSurfaceGrid(N,tu,tv,pd,bk)
+	local position,tex,advance=mesh.Position,mesh.TexCoord,mesh.AdvanceVertex
+	for y=0,N-1 do
+		for x=0,N-1 do
+			local first=y*(N+1)+x
+			for c=1,4 do
+				local k=first+((c==2 or c==3) and 1 or 0)+(c>=3 and N+1 or 0)
+				local nn=smoothNormal[k]
+				position(smoothPos[k])
+				tex(0,(x+((c==2 or c==3) and 1 or 0))/N,(y+(c>=3 and 1 or 0))/N,0,smoothUV[k])
+				tex(1,tu.x,tu.y,tu.z,smoothV[k])
+				tex(2,tv.x,tv.y,tv.z,2*bk)
+				tex(3,nn.x,nn.y,nn.z,pd)
+				advance()
+			end
+		end
+	end
+end
 local function BuildMesh(p, lift)
 	Shared()
 	local P = S.PATCH_UNITS
@@ -2938,27 +3615,25 @@ local function BuildMesh(p, lift)
 	local N = S.BED
 	if p.meshKind == "surf" and p.cMid then
 		lift = lift + S.SMOOTH_DEV
-		mesh.Begin(m, MATERIAL_QUADS, N * N)
-		local ok = pcall(function()
-			for y = 0, N - 1 do
-				for x = 0, N - 1 do
-					for ci = 1, 4 do
-						local cx = x + ((ci == 2 or ci == 3) and 1 or 0)
-						local cy = y + ((ci >= 3) and 1 or 0)
-						local k = cy * (N + 1) + cx
-						local nr = p.cNrm[k]
-						local nn = n * math.sqrt(math.max(1 - nr[1] * nr[1] - nr[2] * nr[2], 0)) + U * nr[1] + V * nr[2]
-						mesh.Position(p.origin + U * (cx / N * P) + V * (cy / N * P) + n * (p.cMid[k] + lift))
-						local bu, bv = B(cx / N, cy / N)
-						mesh.TexCoord(0, cx / N, cy / N, 0, bu)
-						mesh.TexCoord(1, tu.x, tu.y, tu.z, bv)
-						mesh.TexCoord(2, tv.x, tv.y, tv.z, 2 * bk)
-						mesh.TexCoord(3, nn.x, nn.y, nn.z, pd)
-						mesh.AdvanceVertex()
-					end
-				end
+		local delta=Vector()
+		for y=0,N do
+			for x=0,N do
+				local k=y*(N+1)+x
+				local nr=p.cNrm[k]
+				if not smoothPos[k] then smoothPos[k],smoothNormal[k]=Vector(),Vector() end
+				local v,nn=smoothPos[k],smoothNormal[k]
+				v:Set(p.origin)
+				delta:Set(U) delta:Mul(x/N*P) v:Add(delta)
+				delta:Set(V) delta:Mul(y/N*P) v:Add(delta)
+				delta:Set(n) delta:Mul(p.cMid[k]+lift) v:Add(delta)
+				nn:Set(n) nn:Mul(math.sqrt(math.max(1-nr[1]*nr[1]-nr[2]*nr[2],0)))
+				delta:Set(U) delta:Mul(nr[1]) nn:Add(delta)
+				delta:Set(V) delta:Mul(nr[2]) nn:Add(delta)
+				smoothUV[k],smoothV[k]=B(x/N,y/N)
 			end
-		end)
+		end
+		mesh.Begin(m,MATERIAL_QUADS,N*N)
+		local ok=pcall(EmitSurfaceGrid,N,tu,tv,pd,bk)
 		mesh.End()
 		return ok and m or nil
 	end
@@ -2982,11 +3657,18 @@ local function BuildMesh(p, lift)
 		return ok and m or nil
 	end
 	lift = math.max(lift, 0.35)
-	local g, lo = {}, {}
+	local g, lo, delta = reliefPos, reliefLow, Vector()
 	for y = 0, N do
 		for x = 0, N do
 			local mx, mn = CornerAt(p, x, y)
-			g[y * (N + 1) + x] = p.origin + U * (x / N * P) + V * (y / N * P) + n * (mx + lift)
+			local k=y*(N+1)+x
+			local pos=g[k]
+			if not pos then pos=Vector() g[k]=pos end
+			local dx,dy,h=x/N*P,y/N*P,mx+lift
+			pos:Set(p.origin)
+			delta:Set(U) delta:Mul(dx) pos:Add(delta)
+			delta:Set(V) delta:Mul(dy) pos:Add(delta)
+			delta:Set(n) delta:Mul(h) pos:Add(delta)
 			lo[y * (N + 1) + x] = mn
 		end
 	end
@@ -3015,7 +3697,7 @@ end
 
 function S.FreeMeshes(p)
 	if p and p.meshes then
-		for _, m in pairs(p.meshes) do pcall(function() m:Destroy() end) end
+		for _, m in pairs(p.meshes) do if m then pcall(m.Destroy,m) end end
 	end
 	if p then p.meshes = nil end
 end
@@ -3027,7 +3709,8 @@ function S.DrawPatchMesh(p, lift)
 	p.meshes = p.meshes or {}
 	local m = p.meshes[lift]
 	if m == nil then
-		if FrameNumber() ~= buildFrame then buildFrame, builds = FrameNumber(), 0 end
+		local frame=FrameNumber()
+		if frame ~= buildFrame then buildFrame, builds = frame, 0 end
 		local isFlat = p.flat or not p.cMax or p.meshKind == "quad"
 		if not isFlat then
 			if builds >= 48 then return end
@@ -3039,7 +3722,31 @@ function S.DrawPatchMesh(p, lift)
 	if m then m:Draw() end
 end
 
-local function AftMat(aft, fbBlurRT)
+function S.PrepareFilm(pass)
+	local bucket = S.pool[PatchRes()]
+	local slot = bucket and bucket[#bucket]
+	if not slot or not slot.overlay or not slot.overlay[1] then return end
+	local rt = GPU.RT("filmcheck", 8, 8, GPU.FMT_RGBA8)
+	local a, c = EyeAngles(), EyePos()
+	local u, v, n = a:Right(), a:Up(), -a:Forward()
+	local m = BuildMesh({origin = c - n*24 - (u+v)*(S.PATCH_UNITS*.5), U=u,V=v,N=n,flat=true}, .07)
+	if not m then return end
+	render.PushRenderTarget(rt)
+	local ok, err=pcall(function()
+		local mat
+		if pass==1 then mat=slot.overlay[1]
+		elseif pass==2 then mat=slot.surfbase[1]
+		elseif pass==3 then mat=slot.surfcoat[1]
+		elseif pass==4 then mat=staticMat
+		elseif G.SplatMesh and G.SplatMesh.PrepareWall then mat=G.SplatMesh.PrepareWall() end
+		if mat then render.SetMaterial(mat) m:Draw() end
+	end)
+	render.PopRenderTarget()
+	m:Destroy()
+	if not ok then error(err) end
+end
+
+local function AftMat(aft, fbBlurRT, blurName)
 	local m = aft.mat
 	if not m then
 		GPU.aftMatN = (GPU.aftMatN or 0) + 1
@@ -3047,14 +3754,14 @@ local function AftMat(aft, fbBlurRT)
 			["$basetexture"] = aft.rt:GetName(), ["$texture1"] = "_rt_FullFrameFB", ["$linearread_texture1"] = 1,
 			["$texture2"] = aft.dentRt and aft.dentRt:GetName() or "vgui/white", ["$linearread_texture2"] = 1,
 			["$texture5"] = "ghm_physblood/probe_default", ["$linearread_texture5"] = 1,
-			["$texture6"] = fbBlurRT and fbBlurRT:GetName() or "_rt_FullFrameFB", ["$linearread_texture6"] = 1,
+			["$texture6"] = blurName or "_rt_FullFrameFB", ["$linearread_texture6"] = 1,
 			["$texture7"] = GPU.MatTable():GetName(),
 			["$tcsize0"] = 4, ["$tcsize1"] = 4, ["$tcsize2"] = 4, ["$tcsize3"] = 4,
 			["$depthtest"] = 1, ["$cull"] = 0, ["$linearwrite"] = 1 }, true)
 		aft.mat = m
-		aft.fbBlurName = fbBlurRT and fbBlurRT:GetName() or nil
+		aft.fbBlurName = blurName or nil
 	elseif fbBlurRT then
-		local bn = fbBlurRT:GetName()
+		local bn = blurName
 		if aft.fbBlurName ~= bn then
 			aft.fbBlurName = bn
 			m:SetTexture("$texture6", fbBlurRT)
@@ -3068,7 +3775,7 @@ local gPrev = {}
 local function DrawGlobals()
 	local cv = G.cv
 	local fpos, fdir = G.Light.Flashlight()
-	local g1, g2, g3, g4 = 0, 0, cv.normaldepth:GetFloat() * (G.ThickPools() and G.THICK_POOLS_RELIEF or 1), G.BloodAbsorb()
+	local g1, g2, g3, g4 = GPU.HDRMix(), 0, cv.normaldepth:GetFloat() * (G.ThickPools() and G.THICK_POOLS_RELIEF or 1), G.BloodAbsorb()
 	local g5, g6, g7, g8 = cv.smooth:GetInt(), cv.dbgview:GetInt(), cv.reflect:GetFloat(), G.BloodHue()
 	local g9, g10, g11 = cv.colDry:GetFloat(), cv.matlook:GetBool(), cv.poollook:GetFloat()
 	local g12 = G.Glossy()   -- (1.26.12)
@@ -3101,7 +3808,7 @@ function S.DrawStatic()
 	local SetMaterial, LightGet = render.SetMaterial, G.Light.Get
 	local Probes = G.Probes
 	local Elem = G.Elem and G.Elem.Word and G.Elem
-	local fbBlurRT = nil
+	local fbBlurRT, blurName
 	local drawn, updated = 0, 0
 	local useFBBlur = (not G.Gov or (G.Gov.p or 0) <= 0.60) and GPU.UpdateFBBlur ~= nil
 	for _, a in pairs(S.after) do
@@ -3110,8 +3817,9 @@ function S.DrawStatic()
 			if fade > 0 then
 				if not fbBlurRT and useFBBlur and not refr and render.GetRenderTarget() == nil then
 					fbBlurRT = GPU.UpdateFBBlur(sw, sh)
+					blurName = fbBlurRT and fbBlurRT:GetName()
 				end
-				local mat = AftMat(a.aft, fbBlurRT)
+				local mat = AftMat(a.aft, fbBlurRT, blurName)
 				local light = a.dLight
 				if not light or rt - a.dLightT > 0.5 then
 					light = S.PoolLight(a, 0.5)
@@ -3139,7 +3847,7 @@ function S.DrawStatic()
 					a.dWp = a.woundPool
 					a.dVer, a.dLit, a.dFq, a.dDq, a.dPair, a.dMat, a.dSw, a.dSh, a.dEw = ver, light, fq, dq, pair, mat, sw, sh, ew
 					a.dAq, a.dRq, a.dWq = aq, rq, wq
-					GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / a.aft.res, animated and now or 0)
+					GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(a.aft.res), animated and now or 0)
 					GPU.SetC(mat, 1, a.oxy, S.LookPair(pair, a, true, wq / 16), GPU.PackZW(normalDepth, a.surf.fabric or 0, a.btype or 0))
 					-- (1.26.9c) + 1024: a wounded body bled into this pool - its serum ring may show (ghmpb_serumOn in the shader)
 					G.Light.Apply(mat, light, a.surf.rough, smooth + dbg + 32 * S.MatId(a.surfName) + ((a.woundPool and G.NewShaders and G.NewShaders()) and 1024 or 0),
@@ -3164,13 +3872,48 @@ end
 S.POOL_FADEIN = 0.55
 local enhVis, farVis = {}, {}
 
+local ageCache={}
+local ageEpoch=0
+local function liveAbsorption(btype,fraction)
+	local pair=ageCache[btype]
+	if not pair then pair={} ageCache[btype]=pair end
+	if pair.epoch~=ageEpoch then
+		pair.a,pair.b=G.AgedAbsorb(btype)
+		pair.epoch=ageEpoch
+	end
+	local fresh,aged=pair.a,pair.b
+	if fraction<=0 or aged<=fresh*1.001 then return fresh end
+	return fresh*(aged/fresh)^math.min(fraction,1)
+end
+
+local livePack={}
+local function liveFilm(p,age,normalDepth)
+	local bt=p.btype or 0
+	local fabric=p.surf.fabric or 0
+	local pack=livePack[bt]
+	if not pack then pack={} livePack[bt]=pack end
+	if pack.epoch~=ageEpoch or pack.depth~=normalDepth or pack.fabric~=fabric then
+		pack.z,pack.w=GPU.PackZW(normalDepth,fabric,bt)
+		pack.epoch,pack.depth,pack.fabric=ageEpoch,normalDepth,fabric
+	end
+	local bucket=p.lightGroup and S.poolLight and S.poolLight[p.lightGroup]
+	if bucket and bucket.epoch==ageEpoch and bucket.age==age then
+		return bucket.wet,bucket.frac,bucket.shine,pack.z,pack.w
+	end
+	local wet=G.FreshWet and G.FreshWet(age) or 1
+	local frac,shine=G.AgeFrac(age),G.ShineAt(age)
+	if bucket then
+		bucket.wet,bucket.frac,bucket.shine,bucket.epoch,bucket.age=wet,frac,shine,ageEpoch,age
+	end
+	return wet,frac,shine,pack.z,pack.w
+end
 local function ApplyPatchUniforms(mat, p, s, sw, sh, now, normalDepth, smooth, dbg, Probes, bindProbe, enh)
 	local light = S.PoolLight(p, 0.3)
-	GPU.SetC(mat, 0, 1 / sw, 1 / sh, 1 / s.res, now)
+	GPU.SetC(mat, 0, 1 / sw, 1 / sh, GPU.FilmTexel(s.res), now)
 	local gAge = now - (p.groupBorn or p.bornT or p.touched or now)
-	GPU.SetC(mat, 1, p.oxy, S.LookPair(S.PairCode(p.tkey or S.TypeKey(p), p.btype), p, false, G.FreshWet and G.FreshWet(gAge) or 1),
-		GPU.PackZW(normalDepth, p.surf.fabric or 0, p.btype or 0))
-	local ageF = G.AgeFrac(gAge)
+	local wet,ageF,shine,packZ,packW=liveFilm(p,gAge,normalDepth)
+	GPU.SetC(mat, 1, p.oxy, S.LookPair(S.PairCode(p.tkey or S.TypeKey(p), p.btype), p, false, wet),
+		packZ,packW)
 	local fadeIn = 0.999
 	if p.firstKind == 1 and p.firstT then
 		local t = math.Clamp((now - p.firstT) / S.POOL_FADEIN, 0, 1)
@@ -3179,8 +3922,8 @@ local function ApplyPatchUniforms(mat, p, s, sw, sh, now, normalDepth, smooth, d
 	local fedW = (p.fedT and now - p.fedT < 6 and G.NewShaders and G.NewShaders()
 		and (not G.cv.ripples or G.cv.ripples:GetFloat() > 0)) and 1024 or 0
 	G.Light.Apply(mat, light, p.surf.rough, smooth + dbg + 32 * S.MatId(p.surfName) + fedW, fadeIn,
-		p.el and G.Elem and G.Elem.Word(p.el) or 0, G.ShineAt(gAge), enh and G.Glossy())
-	G.Light.ApplySH4(mat, light, p.albedo.x, p.albedo.y, p.albedo.z, G.AbsorbAged(p.btype or 0, ageF))
+		p.el and G.Elem and G.Elem.Word(p.el) or 0, shine, enh and G.Glossy())
+	G.Light.ApplySH4(mat, light, p.albedo.x, p.albedo.y, p.albedo.z, liveAbsorption(p.btype or 0, ageF))
 	if not p.bumpDone then S.AssignBump(p) end
 	if enh then
 		local dt = s.dent and s.dent[p.dentCur or 1]
@@ -3199,9 +3942,9 @@ local function ApplyPatchUniformsPair(matBase, matCoat, p, s, sw, sh, now, norma
 	local light = S.PoolLight(p, 0.3)
 	local invSw, invSh, invRes = 1 / sw, 1 / sh, 1 / s.res
 	local gAge = now - (p.groupBorn or p.bornT or p.touched or now)
-	local lookPair = S.LookPair(S.PairCode(p.tkey or S.TypeKey(p), p.btype), p, false, G.FreshWet and G.FreshWet(gAge) or 1)
-	local packZ, packW = GPU.PackZW(normalDepth, p.surf.fabric or 0, p.btype or 0)
-	local ageF = G.AgeFrac(gAge)
+	local wet,ageF,shine,packZ,packW=liveFilm(p,gAge,normalDepth)
+	local lookPair = S.LookPair(S.PairCode(p.tkey or S.TypeKey(p), p.btype), p, false, wet)
+
 	local fadeIn = 0.999
 	if p.firstKind == 1 and p.firstT then
 		local t = math.Clamp((now - p.firstT) / S.POOL_FADEIN, 0, 1)
@@ -3211,18 +3954,17 @@ local function ApplyPatchUniformsPair(matBase, matCoat, p, s, sw, sh, now, norma
 		and (not G.cv.ripples or G.cv.ripples:GetFloat() > 0)) and 1024 or 0
 	local flags = smooth + dbg + 32 * S.MatId(p.surfName) + fedW
 	local ew = p.el and G.Elem and G.Elem.Word(p.el) or 0
-	local shine = G.ShineAt(gAge)
 	local glossy = G.Glossy()
-	local absAged = G.AbsorbAged(p.btype or 0, ageF)
+	local absAged = liveAbsorption(p.btype or 0, ageF)
 	local rough = p.surf.rough
-	local ax, ay, az = p.albedo.x, p.albedo.y, p.albedo.z
+	local ax, ay, az = p.albedo:Unpack()
 	if not p.bumpDone then S.AssignBump(p) end
 	local dt = s.dent and s.dent[p.dentCur or 1]
 
-	GPU.SetC(matBase, 0, invSw, invSh, invRes, now)
+	GPU.SetC(matBase, 0, invSw, invSh, GPU.FilmTexel(s.res), now)
 	GPU.SetC(matBase, 1, p.oxy, lookPair, packZ, packW)
-	G.Light.Apply(matBase, light, rough, flags, fadeIn, ew, shine, glossy)
-	G.Light.ApplySH4(matBase, light, ax, ay, az, absAged)
+	G.Light.ApplyPair(matBase, light, rough, flags, fadeIn, ew, shine, glossy, matCoat)
+	G.Light.ApplySH4Pair(matBase, light, ax, ay, az, absAged, matCoat)
 	if dt and GPU.texCache[matBase] ~= dt then
 		GPU.texCache[matBase] = dt
 		matBase:SetTexture("$texture3", dt)
@@ -3230,8 +3972,6 @@ local function ApplyPatchUniformsPair(matBase, matCoat, p, s, sw, sh, now, norma
 
 	GPU.SetC(matCoat, 0, invSw, invSh, invRes, now)
 	GPU.SetC(matCoat, 1, p.oxy, lookPair, packZ, packW)
-	G.Light.Apply(matCoat, light, rough, flags, fadeIn, ew, shine, glossy)
-	G.Light.ApplySH4(matCoat, light, ax, ay, az, absAged)
 	if dt and GPU.texCache[matCoat] ~= dt then
 		GPU.texCache[matCoat] = dt
 		matCoat:SetTexture("$texture3", dt)
@@ -3240,6 +3980,7 @@ local function ApplyPatchUniformsPair(matBase, matCoat, p, s, sw, sh, now, norma
 end
 
 function S.DrawOverlays()
+	ageEpoch=ageEpoch+1
 	if not G.cv.enable:GetBool() then return end
 	Shared()
 	UpdateCone()
@@ -3258,15 +3999,20 @@ function S.DrawOverlays()
 		and S.EnhancedReady() and GPU.UpdateFBBlur ~= nil
 
 	if useEnh then
-		local twoPassDist = (G.Gov and G.Gov.TwoPassDist) and G.Gov.TwoPassDist()
-			or ((G.Gov and (G.Gov.p or 0) > 0.5) and 450 or 750)
+		local twoPassDist = FilmRange()
 		local twoPassD2 = twoPassDist * twoPassDist
 		local nEnh, nFar = 0, 0
 		for _, p in pairs(S.patches) do
 			if p.hasBlood and not p.pendingBake and InView(p) and p.slot then
 				local dx, dy, dz = p.cx - ex, p.cy - ey, p.cz - ez
 				local d2 = dx * dx + dy * dy + dz * dz
-				if twoPassD2 > 0 and d2 <= twoPassD2 and p.nrmBuilt and p.slot.surfbase and p.slot.surfbase[p.cur] then
+				-- Keep both halves of the optical pass together. Use a smaller
+				-- re-entry radius to prevent camera jitter at the LOD boundary.
+				local limit = p.enhancedLastDraw == false and twoPassD2 * 0.81 or twoPassD2
+				local pairReady = p.nrmBuilt and p.slot.surfbase and p.slot.surfbase[p.cur]
+					and p.slot.surfcoat and p.slot.surfcoat[p.cur]
+				p.enhancedLastDraw = limit > 0 and d2 <= limit and pairReady ~= nil and pairReady ~= false
+				if p.enhancedLastDraw then
 					nEnh = nEnh + 1
 					enhVis[nEnh] = p
 				else
@@ -3341,6 +4087,8 @@ function S.DrawOverlays()
 end
 
 function S.Clear()
+    spareBeds,fineRuns,finePrev,fineQuads,finePool={},{},{},{},{}
+	S.connected, S.settleLinks=nil,nil
 	for key in pairs(S.patches) do S.RemovePatch(key) end
 	S.ClearAftermath()
 	S.planeTypes = {}
@@ -3353,7 +4101,7 @@ function S.Counts()
 	local a, b = 0, 0
 	for _ in pairs(S.patches) do a = a + 1 end
 	for _ in pairs(S.after) do b = b + 1 end
-	return a, b
+	return activeSlots, b, a - activeSlots
 end
 
 if not next(S.cells) then

@@ -42,7 +42,31 @@ float4 C0 : register(c0);
 float4 C1 : register(c1);
 float4 C2 : register(c2);
 float4 C3 : register(c3);
-float4 C4 : register(c4);
+float4 C4 : register(c11);
+// xy = patch-relative hit UV (can lie on a neighbour), z = crest travel
+// in millimetres, w = decayed slope amplitude, zero for inactive slots.
+float4 WaveA : register(c12);
+float4 WaveB : register(c13);
+float4 WaveC : register(c14);
+
+float2 rippleGrad(float2 uv,float4 src,float width,float2 flow,float jitter)
+{
+    [branch] if (src.w<=0.0) return 0;
+    float2 d = (uv-src.xy)*width-flow;
+    float r = sqrt(dot(d,d)+5.0);
+    float x = r-src.z+jitter;
+    // A broad travelling crest and a smaller trailing trough. The field is
+    // continuous across tiles. Do not bend normals through an obvious dry gap.
+    float band = exp2(-x*x*.0025);
+    float tail = x+25.0;
+    float ring = sin(x*.148)*band-.25*exp2(-tail*tail*.004);
+    float2 mid = lerp(uv,src.xy,.5);
+    float2 inner = lerp(uv,src.xy,.78);
+    float midH = tex2Dlod(State,float4(saturate(mid),0,0)).x;
+    float inH = tex2Dlod(State,float4(saturate(inner),0,0)).x;
+    float link = smoothstep(.003,.060,min(midH,inH));
+    return (d/r)*(src.w*ring*link);
+}
 
 struct PS_INPUT
 {
@@ -60,16 +84,19 @@ float heightAt(float2 uv, float bedC, out float hOut, out float sOut, out float2
 {
 	float4 st = tex2Dlod(State, float4(uv, 0, 0));
 	float dnR = tex2Dlod(Dent, float4(uv, 0, 0)).r;
-	float bdX = tex2Dlod(Bed, float4(uv, 0, 0)).x;
+	// Use the very height field that transported this film. Its units are
+    // centimetres and .w is zero or negative beyond the patch surface.
+    float4 forceN = tex2Dlod(Force, float4(uv, 0, 0));
+    float bdX = forceN.w>0.0 ? forceN.x : bedC;
 	float h = max(st.x, 0.0);
 	float s = max(st.y, 0.0);
 	hOut = h;
 	sOut = s;
 	momOut = st.zw;
 	// Local micro-bed height (mm) levels out as pool deepens
-	float bedRel = clamp((bdX - bedC) * 19.05, -2.0, 2.0) * (1.0 - smoothstep(0.15, 0.85, h));
+	float bedRel = clamp((bdX-bedC)*10.,-.68,.68)*.31*(1.-smoothstep(.06,.68,h));
 	// Smooth hydrostatic height: 0..0.44 mm outer meniscus + very subtle level pool dome (never a pointy drip cone!)
-	float visH = 0.44 * (1.0 - exp(-h / 0.12)) + 0.040 * log(1.0 + min(h, 4.0)) + 0.14 * (1.0 - exp(-s / 0.16));
+	float visH = 0.78 * (1.0 - exp(-h / 0.21)) + 0.27 * log(1.0 + min(h, 6.0)) + 0.14 * (1.0 - exp(-s / 0.16));
 	float dentScale = 0.44 * smoothstep(0.03, 0.24, h + s * 0.5);
 	return bedRel + visH + dnR * dentScale;
 }
@@ -93,7 +120,8 @@ float4 main(PS_INPUT i) : COLOR
 		return float4(0, 0, 0, 0);
 	}
 
-	float4 axC = tex2Dlod(Aux, float4(uv, 0, 0));
+	bedC.x = tex2Dlod(Force,float4(uv,0,0)).x;
+    float4 axC = tex2Dlod(Aux, float4(uv, 0, 0));
 	float4 dnC = tex2Dlod(Dent, float4(uv, 0, 0));
 
 	float2 lo = 0.5 * tx;
@@ -168,10 +196,27 @@ float4 main(PS_INPUT i) : COLOR
 
 	// Scale slope gently by normalDepth (stronger at true meniscus & footprint dents, calm in flat pool interior)
 	float dentActive = saturate(abs(dnC.r) * 2.2);
-	float interiorCalm = lerp(lerp(0.32, 0.14, smoothstep(0.25, 1.1, hC)), 1.0, max(meniscus, dentActive));
-	slopeUV *= clamp(ndepth / 1.6, 0.0, 2.2) * interiorCalm;
-	// Softly clamp maximum fluid slope so specular stays silky and never aliases
-	float slLen = length(slopeUV);
+	// A still pool levels out. Its shallow fringe follows the substrate.
+    float full = smoothstep(.055,.48,hC);
+    float edge = saturate(max(meniscus,1.0-full));
+    float interiorCalm = lerp(.14,.81,max(edge,dentActive));
+    float relief = clamp(ndepth/1.6,0.0,2.0);
+    slopeUV *= relief*interiorCalm;
+    float2 flow = vC*texMm;
+    float surge = smoothstep(5,88,length(flow))*invClot;
+    [branch] if (hC>.012 && WaveA.w+WaveB.w+WaveC.w>0.0)
+    {
+        float2 offset = clamp(flow*.019,-3.0,3.0)*invClot;
+        float jitter = 0.0;
+        float2 wave = rippleGrad(uv,WaveA,texMm/tx,offset,jitter)
+                    + rippleGrad(uv,WaveB,texMm/tx,offset,jitter)
+                    + rippleGrad(uv,WaveC,texMm/tx,offset,jitter);
+        // Soft saturation preserves differences at high relief and ripple settings.
+        float2 tilt = wave * relief;
+        tilt *= rsqrt(1.0+13.0*dot(tilt,tilt));
+        slopeUV += tilt * invClot*invClot*smoothstep(.012,.22,hC)*0.98;
+    }
+    float slLen = length(slopeUV);
 	float maxSl = lerp(0.84, 0.60, roughSub * roughSub);
 	if (slLen > maxSl) slopeUV *= maxSl / slLen;
 
@@ -212,23 +257,21 @@ float4 main(PS_INPUT i) : COLOR
 
 	// Substrate relief depth (mm) from MatT row 3 .y
 	float matId = C1.w;
-	float2 matUV = C4.x > 0.5
-		? float2((matId * 2.0 + 1.0) / 2048.0, (3.0 * 2.0 + 1.0) / 2048.0)
-		: float2((matId * 2.0 + 1.0) / 64.0,   (3.0 * 2.0 + 1.0) / 16.0);
+	float2 matUV = float2((matId * 2.0 + 1.0) / 64.0,   (3.0 * 2.0 + 1.0) / 16.0);
 	float rd = max(tex2Dlod(MatT, float4(matUV, 0, 0)).y, 0.02);
 
 	// Thin films, compressed footprint hollows, and soaking rims inherit substrate micro-normals;
 	// thick fresh pools level out smooth!
 	float hEff = max(hC + min(dnC.r, 0.0) * 0.65, 0.0);
 	float levelFill = smoothstep(0.12 * rd, rd, hEff + 0.25 * sC) * (1.0 - fabric * 0.55 * (1.0 - smoothstep(0.1, 0.5, hEff)));
-	nXY += subN * (1.0 - levelFill);
+	nXY += subN * (1.0 - max(levelFill,full));
 
 	float nLen = length(nXY);
 	if (nLen > 0.92) nXY *= 0.92 / nLen;
 
 	// 6. Physically calibrated per-pixel roughness (0.035..0.94)
 	float wet = smoothstep(0.003, 0.03, hC * poolLook);
-	float rLiquid = lerp(0.28, 0.038, saturate(poolLook));
+	float rLiquid = lerp(0.32, .080+.081*cf+.066*edge+.038*surge, saturate(poolLook));
 	float rWet = lerp(max(roughSub, 0.12), rLiquid, smoothstep(0.02, 0.22, hC * poolLook));
 	// Slightly disturbed roughness inside fresh footprints & directional smudges
 	rWet += (saturate(-dnC.r) * 0.08 + saturate(smLen) * 0.085) * (1.0 - 0.5 * cf);

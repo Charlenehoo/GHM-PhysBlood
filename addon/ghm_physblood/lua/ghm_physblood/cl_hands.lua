@@ -149,7 +149,8 @@ local function Hand(ent, st, h, d, now, scale, wetKeys)
 	local cp, n = cpSide or tr.HitPos, tr.HitNormal
 	local S = G.Surfaces
 	local amt = Amount()
-	local oxy = d and d.oxy or 0.6
+	local pigment = d and d.wetOxy
+	local oxy = (pigment and pigment[wetH >= wetF * 0.35 and key or keyF]) or (d and d.oxy) or 0.6
 	local btype = d and G.Smear.PartType(d, (wetH >= wetF * 0.35 or not keyF) and key or keyF) or (G.BloodTypeOf(ent) or 0)
 	if n.z > 0.5 and C.NearBlood(cp) then C.Probe(hs.probe, cp, n, hs.contact and 0.15 or 0) end
 	local hPool = C.Depth(hs.probe, 0.8, cp, R * 2 + 6) or 0
@@ -167,7 +168,7 @@ local function Hand(ent, st, h, d, now, scale, wetKeys)
 		hs.last = cp
 		if hPool > 0.05 then
 			local pick = math.min(math.pi * (R * 19.05) ^ 2 * 0.5 * math.min(hPool, 1.5) * 0.3, 900)
-			G.Entities.Impact(ent, edge and (cp + n * 0.8) or (center + palm * 0.6), edge and -n or palm, vector_origin, R * 0.6, pick, 1, 0, 1, 0.2, h.hand, { btype = hs.probe.btype })
+			G.Entities.Impact(ent, edge and (cp + n * 0.8) or (center + palm * 0.6), edge and -n or palm, vector_origin, R * 0.6, pick, 1, 0, 1, 0.2, h.hand, { btype = hs.probe.btype, oxy = hs.probe.oxy })
 			H.stats.pickups = H.stats.pickups + 1
 			return
 		end
@@ -215,7 +216,7 @@ local function Hand(ent, st, h, d, now, scale, wetKeys)
 		H.stats.pushes = H.stats.pushes + 1
 		local pick = math.min(L * 19.05 * 2 * halfW * 19.05 * math.max(hPool - 0.04, 0) * 0.35, 600)
 		if pick > 5 then
-			G.Entities.Impact(ent, edge and (cp + n * 0.8) or (center + palm * 0.6), edge and -n or palm, vector_origin, R * 0.6, pick, 1, 0, 1, 0.2, h.hand, { btype = hs.probe.btype })
+			G.Entities.Impact(ent, edge and (cp + n * 0.8) or (center + palm * 0.6), edge and -n or palm, vector_origin, R * 0.6, pick, 1, 0, 1, 0.2, h.hand, { btype = hs.probe.btype, oxy = hs.probe.oxy })
 			H.stats.pickups = H.stats.pickups + 1
 		end
 	end

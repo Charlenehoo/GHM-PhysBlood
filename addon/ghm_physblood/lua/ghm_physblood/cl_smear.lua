@@ -30,7 +30,7 @@ function SM.WetKey(ent, bone, pos)
 	return KeyOf(bi)
 end
 
-function SM.AddWet(d, ent, bone, pos, volume, alt)
+function SM.AddWet(d, ent, bone, pos, volume, alt, oxy)
 	if not volume or volume <= 0 then return end
 	local key = SM.WetKey(ent, bone, pos)
 	if not key then return end
@@ -38,7 +38,15 @@ function SM.AddWet(d, ent, bone, pos, volume, alt)
 	d.wetF = d.wetF or {}
 	local w = d.wet[key] or 0
 	d.wetF[key] = ((d.wetF[key] or 0) * w + (alt and volume or 0)) / (w + volume)
+	-- Transfer the pigment of the liquid on this part, even on a cold ragdoll.
+	d.wetOxy = d.wetOxy or {}
+	local src = math.Clamp(oxy or d.oxy or 0.7, 0, 1)
+	d.wetOxy[key] = ((d.wetOxy[key] or d.oxy or 0.7) * w + src * volume) / (w + volume)
 	d.wet[key] = math.min(w + volume, 80000)
+end
+
+local function CarriedOxy(d, key)
+	return d and ((d.wetOxy and d.wetOxy[key]) or d.oxy) or 0.7
 end
 
 function SM.PartType(d, key, fallback)
@@ -76,7 +84,7 @@ local function Parts(ent)
 end
 
 local probeMat
-function SM.RequestProbe(ps, cp, n)
+function SM.RequestProbe(ps, cp, n, contact)
 	if #SM.probeQ >= MAX_PROBES then return end
 	local S = G.Surfaces
 	local P = S.PATCH_UNITS
@@ -85,7 +93,7 @@ function SM.RequestProbe(ps, cp, n)
 		local rel = cp - p.origin
 		ps.oxy, ps.btype, ps.live = p.oxy, p.btype, true
 		ps.frost = p.el and p.el.frost or 0
-		SM.probeQ[#SM.probeQ + 1] = { p = p, u = rel:Dot(p.U) / P, v = rel:Dot(p.V) / P, ps = ps, plane = S.TypeKey(p) }
+		SM.probeQ[#SM.probeQ + 1] = { p = p, u = rel:Dot(p.U) / P, v = rel:Dot(p.V) / P, ps = ps, contact = contact, plane = S.TypeKey(p) }
 		return
 	end
 	local a = (p and S.after[p.key]) or (key and S.after[key])
@@ -95,7 +103,7 @@ function SM.RequestProbe(ps, cp, n)
 			local rel = cp - a.origin
 			ps.oxy, ps.btype, ps.live = a.oxy, a.btype, false
 			ps.frost = a.el and a.el.frost or 0
-			SM.probeQ[#SM.probeQ + 1] = { a = a, u = rel:Dot(a.U) / P, v = rel:Dot(a.V) / P, ps = ps, dry = dry, plane = S.TypeKey(a) }
+			SM.probeQ[#SM.probeQ + 1] = { a = a, u = rel:Dot(a.U) / P, v = rel:Dot(a.V) / P, ps = ps, contact = contact, dry = dry, plane = S.TypeKey(a) }
 			return
 		end
 	end
@@ -170,6 +178,7 @@ function SM.ReadProbes(q)
 		local pt = pr.plane and types[pr.plane]
 		if pt then pr.ps.btype = (pt.b ~= nil and frac > 0.5) and pt.b or pt.a end
 		pr.ps.hT = now
+		pr.ps.sampleAt = pr.contact
 	end
 	SM.stats.probes = SM.stats.probes + #q
 end
@@ -190,7 +199,7 @@ SM.Settling = Settling
 local function Move(ent, d, ps, part, p, cp, n, seg, L, R, tr, speed, st)
 	local S = G.Surfaces
 	local amt = G.cv.smearamt:GetFloat()
-	local oxy, btype = d and d.oxy or 0.7, SM.PartType(d, part.key)
+	local oxy, btype = CarriedOxy(d, part.key), SM.PartType(d, part.key)
 	local wet = d and d.wet and d.wet[part.key] or 0
 	local fast = math.Clamp((speed - 400) / 400, 0, 1)
 	if Settling(st, speed) then return end
@@ -203,7 +212,11 @@ local function Move(ent, d, ps, part, p, cp, n, seg, L, R, tr, speed, st)
 			SM.stats.smears = SM.stats.smears + 1
 		end
 	end
-	local freshProbe = ps.h and CurTime() - (ps.hT or 0) < 1.0
+	-- A depth readback belongs to one footprint. Do not apply a deep
+	-- sample again several ticks later on an already dry part of the floor.
+	local reach = R + math.min(L * 2.45, 18)
+	local freshProbe = ps.h and CurTime() - (ps.hT or 0) < 0.4
+		and ps.sampleAt and cp:DistToSqr(ps.sampleAt) <= reach * reach
 	local h = freshProbe and ps.h or 0
 	if h > 0.06 and speed > 15 then
 		local wipe = ps.live and 0.35 or 0.24
@@ -217,13 +230,13 @@ local function Move(ent, d, ps, part, p, cp, n, seg, L, R, tr, speed, st)
 			local area = (L * 19.05) * (2 * R * 0.85 * 19.05)
 			local pick = math.min(area * math.max(h - 0.04, 0) * wipe, 1500)
 			if pick > 8 then
-				G.Entities.Impact(ent, p - n * (R * 0.6), -n, vector_origin, R * 0.9, pick, 1, 0, 1, 0, part.bone, { btype = ps.btype, oxy = ps.oxy })
+				local accepted = G.Entities.Impact(ent, p - n * (R * 0.6), -n, vector_origin, R * 0.9, pick, 1, 0, 1, 0, part.bone, { btype = ps.btype, oxy = ps.oxy })
 				local dom = G.Entities.domains and G.Entities.domains[ent]
-				if dom then
+				-- Entities.Impact already credits AddWet once, including merged impacts.
+				if accepted and dom then
 					dom.pickedUp = true
-					SM.AddWet(dom, ent, part.bone, p, pick * 0.55, dom.btype and ps.btype and ps.btype ~= dom.btype)
+					SM.stats.pickups = SM.stats.pickups + 1
 				end
-				SM.stats.pickups = SM.stats.pickups + 1
 			end
 		end
 	end
@@ -277,7 +290,7 @@ local function Part(ent, d, st, part, now, dt, scale)
 		if hFall and hFall > 0.08 then
 			local out = G.Contact.Splash(cp, n, hFall, into, R * 1.3, v, ent, ps.fall.oxy or (d and d.oxy), ps.fall.btype or (d and d.btype), tr)
 			if out > 0 then
-				G.Entities.Impact(ent, p - n * (R * 0.6), -n, vector_origin, R, math.min(out * 0.15, 800), 1, 0, 1, 0.2, part.bone, { btype = ps.fall.btype })
+				G.Entities.Impact(ent, p - n * (R * 0.6), -n, vector_origin, R, math.min(out * 0.15, 800), 1, 0, 1, 0.2, part.bone, { btype = ps.fall.btype, oxy = ps.fall.oxy })
 			end
 		elseif (slam or into > 110) and wet > 40 and G.cv.smearamt:GetFloat() > 0 then
 			-- (2.1.0) Only transfer a landing smear when the contacting bone has real wound/picked-up wetness,
@@ -288,16 +301,18 @@ local function Part(ent, d, st, part, now, dt, scale)
 				local seg = -vt * 0.03
 				local vol = math.min(wet * 0.2, 300 * G.cv.smearamt:GetFloat())
 				G.Surfaces.Impact(cp, n, seg, R * 0.8, vol, 3, 0, 1, 0.4, tr,
-					d.oxy or 0.7, SM.PartType(d, part.key))
+					CarriedOxy(d, part.key), SM.PartType(d, part.key))
 				d.wet[part.key] = wet - vol
 				SM.stats.smears = SM.stats.smears + 1
 			end
 		end
 		ps.last, ps.lastN = cp, n
 	end
-	if now - (ps.probeT or 0) > 0.25 then
+	-- Keep up with fast sweeps without increasing the queue cap or idle work.
+	local interval = vt:LengthSqr() > 900 and 0.17 or 0.25
+	if now - (ps.probeT or 0) > interval then
 		ps.probeT = now
-		SM.RequestProbe(ps, cp, n)
+		SM.RequestProbe(ps, cp, n, cp)
 	end
 end
 
@@ -345,7 +360,7 @@ local function Body(ent, now)
 						local give = math.min(bestWet * 0.16, 220)
 						local bt = SM.PartType(d, bestKey)
 						local boneO = U and U.NearestBone and U.NearestBone(other, hitP) or nil
-						if G.Entities.Impact(other, hitP, -dir, dir * 45, 0.52, give, 1, 0, 1.35, 0.25, boneO, { btype = bt, oxy = d.oxy or 0.65 }) then
+						if G.Entities.Impact(other, hitP, -dir, dir * 45, 0.52, give, 1, 0, 1.35, 0.25, boneO, { btype = bt, oxy = CarriedOxy(d, bestKey) }) then
 							d.wet[bestKey] = math.max(bestWet - give, 0)
 							SM.stats.transfers = (SM.stats.transfers or 0) + 1
 							break

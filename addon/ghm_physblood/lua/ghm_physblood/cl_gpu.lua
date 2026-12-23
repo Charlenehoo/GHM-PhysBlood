@@ -2,6 +2,20 @@ local G = GHMPB
 G.GPU = G.GPU or {}
 local GPU = G.GPU
 
+local hdrFrame, hdrMix = -1, 0
+function GPU.HDRMix()
+	local frame = FrameNumber()
+	if hdrFrame ~= frame then
+		hdrFrame = frame
+		hdrMix = G.cv.hdrcorrect:GetBool() and render.GetHDREnabled and render.GetHDREnabled() and 0.11 or 0
+	end
+	return hdrMix
+end
+
+function GPU.FilmTexel(size)
+	return (GPU.HDRMix() > 0 and -1 or 1) / size
+end
+
 local RT_FLAGS = bit.bor(4, 8, 256, 512, 32768)
 GPU.FMT_F16 = IMAGE_FORMAT_RGBA16161616F
 GPU.FMT_RGBA8 = IMAGE_FORMAT_RGBA8888
@@ -178,6 +192,24 @@ function GPU.FullQuad(W, H, p1, p2, p3)
 	fqItem[5], fqItem[6], fqItem[7] = nil, nil, nil
 end
 
+local simMeshes = {}
+local simZero = {0, 0, 0, 0}
+function GPU.SimQuad(size, inView)
+	local m = simMeshes[size]
+	if GPU.isDX11 then return GPU.FullQuad(size,size,simZero) end
+	if m == nil then
+		m = Mesh(GPU.Blit())
+		mesh.Begin(m, MATERIAL_QUADS, 1)
+		EmitQuad(size, size, 0, 0, size, size, simZero)
+		mesh.End()
+		simMeshes[size] = m
+	end
+	if inView then m:Draw() return end
+	cam.Start2D()
+	m:Draw()
+	cam.End2D()
+end
+
 function GPU.Blit()
 	if not GPU.matBlit then
 		GPU.matBlit = GPU.Mat("blit", "clip_vs30", "blit_ps30", { ["$tcsize0"] = 4, ["$tcsize1"] = 4 })
@@ -208,21 +240,33 @@ function GPU.ImpactTable()
 	return GPU.rtImpacts
 end
 
-local function EmitConst(W, H, x0, y0, a, b, c, d)
-	local x1, y1 = x0 + 1, y0 + 1
-	for ci = 1, 4 do
-		local cc = CORNERS[ci]
-		local u, v = (cc[1] == 0 and x0 or x1) / W, (cc[2] == 0 and y0 or y1) / H
-		if GPU.isDX11 then
-			vtmp:SetUnpacked(u * 2 - 1, 1 - v * 2, 0)
-		else
-			vtmp:SetUnpacked(u * 2 - 1 - 1 / W, 1 - v * 2 + 1 / H, 0)
+local impactVerts, impactU, impactV = {}, {}, {}
+local impactW, impactH, impactMode
+local function ImpactGrid(w,h)
+	if w==impactW and h==impactH and GPU.isDX11==impactMode then return end
+	local dx,dy=GPU.isDX11 and 0 or 1/w,GPU.isDX11 and 0 or 1/h
+	for y=0,h do
+		for x=0,w do
+			local i=y*(w+1)+x
+			local u,v=x/w,y/h
+			impactVerts[i]=Vector(u*2-1-dx,1-v*2+dy,0)
+			impactU[i],impactV[i]=u,v
 		end
-		mPos(vtmp)
-		mTC(0, u, v, 0, 0)
-		mTC(1, a, b, c, d)
-		mAdv()
 	end
+	impactW,impactH,impactMode=w,h,GPU.isDX11
+end
+local function ImpactVertex(i,a,b,c,d)
+	mPos(impactVerts[i])
+	mTC(0,impactU[i],impactV[i],0,0)
+	mTC(1,a,b,c,d)
+	mAdv()
+end
+local function EmitConst(W,H,x0,y0,a,b,c,d)
+	local i=y0*(W+1)+x0
+	ImpactVertex(i,a,b,c,d)
+	ImpactVertex(i+1,a,b,c,d)
+	ImpactVertex(i+W+2,a,b,c,d)
+	ImpactVertex(i+W+1,a,b,c,d)
 end
 local function EmitImpacts(W, H, list, first, count)
 	for k = 0, count - 1 do
@@ -244,6 +288,7 @@ function GPU.UploadImpacts(list, first, count)
 	local rt = GPU.ImpactTable()
 	local W, H = GPU.IMPACT_COLS, 4
 	if count <= 0 then return rt end
+	ImpactGrid(W,H)
 	render.PushRenderTarget(rt)
 	render.SetMaterial(GPU.Blit())
 	cam.Start2D()
@@ -257,24 +302,9 @@ function GPU.UploadImpacts(list, first, count)
 end
 
 GPU.MATTAB_W, GPU.MATTAB_H = 64, 16
--- (1.26.12) the pool detail of Cazanu Blood Pools (his blood-surface map, used with his permission), drawn the way GHM
--- PhysBlood for Arma 3 draws it (the shader side is ghmpb_caz.h): the world surface shaders have no free sampler, so the
--- material table moved into a 2048 x 2048 atlas that holds his map as well (packed by tools/make_caz_atlas.py into
--- materials/ghm_physblood/cazanu/pool_detail.vtf and copied in here; auto mip-mapped; layout in ghmpb_caz.h). The table
--- sits at (GPU.MATTAB_X, GPU.MATTAB_Y). DirectX 11 (_ps50) and shader packs older than 1.26.12 keep the 64 x 8 table
-GPU.ATLAS_W, GPU.ATLAS_H = 2048, 2048
-GPU.MATTAB_X, GPU.MATTAB_Y = 0, 0     -- (the far corner of the tile's gutter: the detail never reads it)
-GPU.CAZ_TEX = "ghm_physblood/cazanu/pool_detail"
 function GPU.MatTable()
 	if not GPU.rtMatTable then
-		GPU.atlasOn = not GPU.isDX11 and G.NewShaders and G.NewShaders() or false
-		if GPU.atlasOn then
-			GPU.rtMatTable = GetRenderTargetEx(GPU.Name("mattable_atlas2"), GPU.ATLAS_W, GPU.ATLAS_H, RT_SIZE_LITERAL,
-				MATERIAL_RT_DEPTH_NONE, bit.bor(2, 4, 8, 32768), CREATERENDERTARGETFLAGS_AUTOMIPMAP or 2, GPU.FMT_F16)
-			GPU.matTableT = 0   -- (filled in the same frame, before anything is drawn with it)
-		else
-			GPU.rtMatTable = GPU.RT("mattable", GPU.MATTAB_W, GPU.MATTAB_H, GPU.FMT_F16)
-		end
+		GPU.rtMatTable = GPU.RT("mattable", GPU.MATTAB_W, GPU.MATTAB_H, GPU.FMT_F16)
 	end
 	return GPU.rtMatTable
 end
@@ -291,41 +321,19 @@ function GPU.MatTableList(ox, oy)
 	end
 	return list
 end
--- the detail part of the atlas: Cazanu's map, or neutral (no change to the look) with "Pool detail" off or the file
--- missing. Done with every table upload: a render target can lose its contents (alt-tab, video settings)
-function GPU.FillAtlas(rt)
-	if GPU.cazOK == nil then GPU.cazOK = file.Exists("materials/" .. GPU.CAZ_TEX .. ".vtf", "GAME") end
-	if GPU.cazOK and G.cv.pooldetail and G.cv.pooldetail:GetBool() then
-		GPU.Copy(rt, GPU.CAZ_TEX)
-	else
-		GPU.ClearTo(rt, 0.4, 0.5, 0.5, 0.5)
-	end
-end
 GPU.matTableDirty = true
 function GPU.UploadMatTable(force)
 	local now = RealTime()
-	-- (2.0.0) eliminate the 2-second 42 MB 2048x2048 RGBA16F atlas re-blit & mipgen hitch:
-	-- upload once on init / setting change / material rebuild, with a gentle 60 s alt-tab safety refresh
 	if not force and not GPU.matTableDirty and now < GPU.matTableT then return end
 	GPU.matTableDirty = false
 	GPU.matTableT = now + 60
 	local rt = GPU.MatTable()
-	if GPU.atlasOn then
-		GPU.matTableListA = GPU.matTableListA or GPU.MatTableList(GPU.MATTAB_X, GPU.MATTAB_Y)
-		GPU.FillAtlas(rt)
-		render.PushRenderTarget(rt)
-		render.SetMaterial(GPU.Blit())
-		GPU.Quads(GPU.ATLAS_W, GPU.ATLAS_H, GPU.matTableListA)
-		render.PopRenderTarget()
-		return
-	end
 	GPU.matTableList = GPU.matTableList or GPU.MatTableList()
 	render.PushRenderTarget(rt)
 	render.SetMaterial(GPU.Blit())
 	GPU.Quads(GPU.MATTAB_W, GPU.MATTAB_H, GPU.matTableList)
 	render.PopRenderTarget()
 end
-cvars.AddChangeCallback("ghmpb_pool_detail", function() GPU.matTableDirty = true end, "ghmpb_gpu_atlas")
 -- (1.26.12) "Glossy blood" (ghmpb_glossy): Fresnel F0 0.065 instead of the physical 0.027 on wet world blood (+ 8192 in
 -- the reflection word, read by the 1.26.12 world surface shaders only - not with DirectX 11 or an older shader pack)
 function G.Glossy()
@@ -403,6 +411,73 @@ function GPU.TileOrigin(index)
 	return (index % per) * GPU.TILE, math.floor(index / per) * GPU.TILE
 end
 
+local tileMeshes={}
+local tileUV={{0,0,0,0},{1,0,0,0},{1,1,0,0},{0,1,0,0}}
+local function TilePayload(i) return tileUV[i] end
+local function TileMesh(index,x,y)
+	local size,step=GPU.READBACK,GPU.TILE
+	local m=tileMeshes[index]
+	if not m then
+		m=Mesh(GPU.Blit())
+		mesh.Begin(m,MATERIAL_QUADS,1)
+		EmitQuad(size,size,x,y,x+step,y+step,TilePayload)
+		mesh.End()
+		tileMeshes[index]=m
+	end
+	return m
+end
+function GPU.ReduceTile(index,x,y)
+	if GPU.isDX11 then
+		GPU.Quads(GPU.READBACK,GPU.READBACK,{{x,y,x+GPU.TILE,y+GPU.TILE,TilePayload}})
+		return
+	end
+	TileMesh(index,x,y):Draw()
+end
+function GPU.PrepareTiles(first)
+	if GPU.isDX11 then return end
+	for i=first,first+7 do TileMesh(i,GPU.TileOrigin(i)) end
+end
+
+local clears={}
+local clearValue={0,0,1,1}
+function GPU.ClearMesh(size)
+	if GPU.isDX11 then return end
+	local m=clears[size]
+	if not m then
+		m=Mesh(GPU.Blit())
+		mesh.Begin(m,MATERIAL_QUADS,1)
+		EmitQuad(size,size,0,0,size,size,clearValue)
+		mesh.End()
+		clears[size]=m
+	end
+	return m
+end
+function GPU.ClearRun(rt,inView)
+	local size=rt:Width()
+	if GPU.isDX11 or rt:Height()~=size then return GPU.FullQuad(size,rt:Height(),clearValue) end
+	if not inView then cam.Start2D() end
+	GPU.ClearMesh(size):Draw()
+	if not inView then cam.End2D() end
+end
+
+function GPU.ClearBuffers(buffers)
+	if GPU.isDX11 or not render.SetRenderTarget then
+		for i=1,#buffers do
+			render.PushRenderTarget(buffers[i])
+			render.Clear(0,0,0,0)
+			render.PopRenderTarget()
+		end
+		return
+	end
+	render.PushRenderTarget(buffers[1])
+	render.Clear(0,0,0,0)
+	for i=2,#buffers do
+		render.SetRenderTarget(buffers[i])
+		render.Clear(0,0,0,0)
+	end
+	render.PopRenderTarget()
+end
+
 -- (1.26.12) "Thick pools" (ghmpb_thick_pools, Look tab): world blood holds 1.8x the surface pinning of the Thickness setting
 -- before it spreads - pools stand deeper and rounder, so the dark deep middle of the pool shader shows - and the film relief
 -- of world blood is 1.5x (raised rims). Bodies are not changed
@@ -413,10 +488,29 @@ function G.ThickPools() return G.cv.thickpools ~= nil and G.cv.thickpools:GetBoo
 -- construct tiles - pools spread thin and wide and looked flat), so the base pinning goes with that height squared (the
 -- sim's front stands at the square root of its pinning); and moving blood leaves the Arma film behind (1.6 x hret)
 G.ARMA_POOLS, G.ARMA_PIN_K = true, 0.2
+local simFrame, settings = -1, {}
+local function SimSettings()
+	local frame = FrameNumber()
+	if frame ~= simFrame then
+		local cv = G.cv
+		settings.dry = G.DryTime()
+		settings.thick = cv.thickness:GetFloat()
+		settings.visc = cv.viscosity:GetFloat()
+		settings.soak = G.SoakMult()
+		settings.rate = cv.coag:GetBool() and (4.8 / G.CoagTime()) or 0
+		settings.crust = math.Clamp(cv.crust:GetFloat(), 0, .95)
+		local wash = cv.waterwash and cv.waterwash:GetFloat() or 1
+		settings.wash = 2 * math.floor(math.Clamp(wash, 0, 3) * 4 + .5)
+		settings.worldThick = G.ThickPools() and math.min(settings.thick * G.THICK_POOLS_PIN, 4.5) or settings.thick
+		simFrame = frame
+	end
+	return settings
+end
+
 function GPU.SimParams(mat, sf, size, dt, mask, voidFlag, ox, oy, hf, parity, water, el, soakK, fed)
-	local tauInv = G.DryMult(sf) / G.DryTime()
-	local thick = G.cv.thickness:GetFloat()
-	local visc = G.cv.viscosity:GetFloat()
+	local cfg = SimSettings()
+	local tauInv = G.DryMult(sf) / cfg.dry
+	local thick, visc = cfg.thick, cfg.visc
 	local heat, frost = el and el.heat or 0, el and el.frost or 0
 	local muM, pinM, dryM, absM, clotM = 1, 1, 1, 1, 1
 	if heat > 0 or frost > 0 then
@@ -434,7 +528,7 @@ function GPU.SimParams(mat, sf, size, dt, mask, voidFlag, ox, oy, hf, parity, wa
 	-- to floors that step with the floor build (simfloor_ps30, S.StepAll); without it (the old DirectX 11 set) floors keep
 	-- the settings they had
 	local floorFlow = world and -(hf[4] or 0) > 300 and G.Surfaces ~= nil and G.Surfaces.FloorSimOK == true
-	if world and G.ThickPools() then thick = math.min(thick * G.THICK_POOLS_PIN, 4.5) end   -- (1.26.12)
+	if world then thick = cfg.worldThick end
 	-- (1.26.9d) a pool a bleeding body is still feeding (fed 1 -> 0 over 6 s after the last inflow): the fresh blood flowing in
 	-- keeps the edge moving - it grips the floor less and runs a little thinner, so the pool keeps pushing out in lobes and fills
 	-- the gaps while the body bleeds, and settles once the bleeding stops
@@ -452,18 +546,16 @@ function GPU.SimParams(mat, sf, size, dt, mask, voidFlag, ox, oy, hf, parity, wa
 		hretB = math.max(sf.hret, 0.02) * 1.6
 	end
 	GPU.SetC(mat, 1, sf.mu * visc * muM * (floorFlow and 0.58 or 1), pinB, hretB, sf.hdry)
-	GPU.SetC(mat, 2, sf.lift * math.sqrt(thick), sf.liftk, tauInv * (sf.dryk or 1) * dryM, sf.kabs * absM * G.SoakMult() * (soakK or 1))
-	GPU.SetC(mat, 3, sf.cap, sf.pressPin * (floorFlow and 0.55 or (world and 1.35 or 1)), 0.5, 0.5)
-	local rate = G.cv.coag:GetBool() and (4.8 / G.CoagTime()) or 0
-	rate = rate * clotM
+	GPU.SetC(mat, 2, sf.lift * math.sqrt(thick), sf.liftk, tauInv * (sf.dryk or 1) * dryM, sf.kabs * absM * cfg.soak * (soakK or 1))
+	GPU.SetC(mat, 3, sf.cap, sf.pressPin * (floorFlow and 0.55 or (world and 1.35 or 1)), floorFlow and math.Clamp(visc*1.42, .3, 5) or 0.5, 0.5)
+	local rate = cfg.rate * clotM
 	if heat > 0 and rate <= 0 then rate = 0.4 * heat end
 	local w1, w2, w3 = -1e4, 0, 0
 	if water then w1, w2, w3 = water[1], water[2] or 0, water[3] or 0 end
-	local wash = G.cv.waterwash and G.cv.waterwash:GetFloat() or 1
-	local p14 = (parity or 0) + 2 * math.floor(math.Clamp(wash, 0, 3) * 4 + 0.5)
+	local p14 = (parity or 0) + cfg.wash
 	local h1, h2, h3, h4 = 0, 0, 0, 0
 	if hf then h1, h2, h3, h4 = hf[1] or 0, hf[2] or 0, hf[3] or 0, hf[4] or 0 end
-	GPU.SetRowsN(mat, "$viewprojmat", rate, G.CLOT_VISC or 30, G.CLOT_PIN or 4, math.Clamp(G.cv.crust:GetFloat(), 0, 0.95), voidFlag or 0, ox or 0, oy or 0, thick - 1,
+	GPU.SetRowsN(mat, "$viewprojmat", rate, G.CLOT_VISC or 30, G.CLOT_PIN or 4, cfg.crust, voidFlag or 0, ox or 0, oy or 0, thick - 1,
 		h1, h2, h3, h4, p14, w1, w2, w3)
 end
 
@@ -502,6 +594,22 @@ local function Scratch(res)
 	return scratch[res]
 end
 
+local function PreserveFilm(src, res)
+	local dst=Scratch(res)
+	if not GPU.isDX11 and render.CopyRenderTargetToTexture then
+		render.PushRenderTarget(src)
+		render.CopyRenderTargetToTexture(dst)
+		render.PopRenderTarget()
+	else
+		GPU.matCopy:SetTexture("$basetexture",src)
+		render.PushRenderTarget(dst)
+		render.SetMaterial(GPU.matCopy)
+		GPU.FullQuad(res,res,GPU.UVPayload)
+		render.PopRenderTarget()
+	end
+	return dst
+end
+
 function GPU.BakeDentInto(a, dentRt)
 	if not a or not a.dentRt or not dentRt then return end
 	local res = a.res
@@ -513,27 +621,23 @@ function GPU.BakeDentInto(a, dentRt)
 		GPU.SetC(GPU.matCopy, 0, 1, 1, 1, 1)
 		GPU.SetC(GPU.matCopy, 1, 0, 0, 0, 0)
 	end
-	local old = nil
-	if a.dentUsed then
-		old = Scratch(res)
-		GPU.matCopy:SetTexture("$basetexture", a.dentRt)
-		render.PushRenderTarget(old)
-		render.SetMaterial(GPU.matCopy)
-		GPU.FullQuad(res, res, GPU.UVPayload)
-		render.PopRenderTarget()
-	end
+	local old = a.dentUsed and PreserveFilm(a.dentRt,res)
 	local m = GPU.matBakeDent
 	m:SetTexture("$basetexture", dentRt)
 	m:SetTexture("$texture1", old or "vgui/white")
 	GPU.SetC(m, 0, old and 1 or 0, 0, 0, 0)
 	render.PushRenderTarget(a.dentRt)
 	render.SetMaterial(m)
-	GPU.FullQuad(res, res)
+	GPU.SimQuad(res)
 	render.PopRenderTarget()
 	a.dentUsed = true
 end
 
-local function uvPayload(ci, u, v) return { u, v, 0, 0 } end
+local uvValue={0,0,0,0}
+local function uvPayload(ci, u, v)
+	uvValue[1],uvValue[2]=u,v
+	return uvValue
+end
 GPU.UVPayload = uvPayload
 
 function GPU.Copy(dst, src)
@@ -555,15 +659,7 @@ function GPU.BakeInto(a, state, aux, bed, dryT, acc)
 		GPU.SetC(GPU.matCopy, 0, 1, 1, 1, 1)
 		GPU.SetC(GPU.matCopy, 1, 0, 0, 0, 0)
 	end
-	local old = nil
-	if a.used then
-		old = Scratch(res)
-		GPU.matCopy:SetTexture("$basetexture", a.rt)
-		render.PushRenderTarget(old)
-		render.SetMaterial(GPU.matCopy)
-		GPU.FullQuad(res, res, uvPayload)
-		render.PopRenderTarget()
-	end
+	local old = a.used and PreserveFilm(a.rt,res)
 	local m = GPU.matBake
 	m:SetTexture("$basetexture", state)
 	m:SetTexture("$texture1", aux)
@@ -572,7 +668,7 @@ function GPU.BakeInto(a, state, aux, bed, dryT, acc)
 	GPU.SetC(m, 0, old and 1 or 0, bed and 1 or 0, old and (dryT or 0) or 0, (not bed and acc) and 1 or 0)
 	render.PushRenderTarget(a.rt)
 	render.SetMaterial(m)
-	GPU.FullQuad(res, res)
+	GPU.SimQuad(res)
 	render.PopRenderTarget()
 	a.used = true
 end

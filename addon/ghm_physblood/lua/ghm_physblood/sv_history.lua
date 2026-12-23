@@ -8,9 +8,9 @@ util.AddNetworkString("ghmpb_hist_resync")
 
 local FL = { FCVAR_ARCHIVE }
 G.cv_sv_hist = CreateConVar("ghmpb_sv_history", "1", FL, "GHM PhysBlood: players who arrive later (or join) see the blood that was left before", 0, 1)
-G.cv_sv_histtime = CreateConVar("ghmpb_sv_history_time", "900", FL, "GHM PhysBlood: seconds the server remembers blood for players who arrive later", 30, 7200)
-G.cv_sv_histmax = CreateConVar("ghmpb_sv_history_max", "3000", FL, "GHM PhysBlood: most blood records the server keeps for players who arrive later", 100, 20000)
-G.cv_sv_histrange = CreateConVar("ghmpb_sv_history_range", "2500", FL, "GHM PhysBlood: distance (units) at which a player gets the blood left before he arrived", 500, 20000)
+G.cv_sv_histtime = CreateConVar("ghmpb_sv_history_time", "900", FL, "GHM PhysBlood: seconds the server remembers blood for players who arrive later", 30)
+G.cv_sv_histmax = CreateConVar("ghmpb_sv_history_max", "3000", FL, "GHM PhysBlood: most blood records the server keeps for players who arrive later", 100)
+G.cv_sv_histrange = CreateConVar("ghmpb_sv_history_range", "2500", FL, "GHM PhysBlood: distance (units) at which a player gets the blood left before he arrived", 500)
 
 local CELL = 1024
 local floor = math.floor

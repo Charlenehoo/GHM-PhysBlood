@@ -43,9 +43,9 @@ float ghmpb_poolCut(float2 uv, float tx, float2 guv)
 	// now follows the world-anchored pore noise only (at the neutral relief level the old mix had)
 	// sub-texel pores and grains, anchored to the world (continuous across patch borders)
 	float2 gp = guv / tx;
-	float ne = 0.6 * ghmpb_vnoise(gp * 0.85 + 3.7) + 0.4 * ghmpb_vnoise(gp * 2.6 + 11.3);
+	float ne = 0.6 * ghmpb_vnoise(float2(.47*gp.x+.25*gp.y,.47*gp.y-.25*gp.x) + 3.7) + 0.4 * ghmpb_vnoise(gp * 1.13 + 11.3);
 	// isolated high spots, not a uniform thinning
-	float B = smoothstep(0.3, 0.85, 0.275 + 0.45 * ne);
+	float B = smoothstep(0.3, 0.85, 0.245 + 0.41 * ne);
 	return GHMPB_CUT * min(hN, 1.2) * B;
 }
 

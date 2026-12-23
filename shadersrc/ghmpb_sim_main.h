@@ -116,8 +116,7 @@ float pinNoise(float2 uv)
 	float2 p = uv / C0.xy + C12.yz;
 #if GHMPB_SIMBODY
 	// crisp multi-octave micro-pinning so body streams split into fine narrow branching fingers like faces
-	float n = 0.50 * ghmpb_vnoise(p * 0.16) + 0.32 * ghmpb_vnoise(p * 0.48 + 17.0) + 0.18 * ghmpb_vnoise(p * 1.25 + 41.0);
-	return lerp(0.42, 1.88, n * n * (3.0 - 2.0 * n));
+	return tex2Dlod(NbR, float4(p / 512.0, 0, 0)).r;
 #else
 	// broad lobes (~10 texels) with a little fine grain: irregular but rounded outlines
 	float n = 0.65 * ghmpb_vnoise(p * 0.09) + 0.25 * ghmpb_vnoise(p * 0.27 + 17.0) + 0.1 * ghmpb_vnoise(p * 0.8 + 41.0);
@@ -127,6 +126,14 @@ float pinNoise(float2 uv)
 }
 
 // depth of a texel below the water surface (u; < 0 above it, -1e4 without water)
+#if GHMPB_SIMBODY
+float filmPin(float2 state)
+{
+	float track = saturate(state.x * 7.0 + state.y * 1.4);
+	return 1.0 + C13.y * ((0.18 - 0.14 * C13.z) - 0.45 * track);
+}
+#endif
+
 float waterDepth(float2 uvq)
 {
 #if GHMPB_SIMBODY
@@ -207,10 +214,14 @@ float edgeArma(float hi, float hj, float4 fi, float4 fjx, float2 vi, float2 vj, 
 	float Hi = gi + hi, Hj = gj + hj;
 	// (PhysBlood 2.0) symmetric Arma-3 impact momentum carry (gpb_pool.cpp:240): fast arterial spurts streak & pool directionally
 	float vAlong = 0.5 * dot(vi + vj, d) / dist * dxm;
-	float dBias = (Hi - Hj) + 2.0 * vAlong;
+	// A filled pair of measured groove cells conducts an advancing film.
+	// Use a symmetric weight for each shared edge to preserve volume.
+	float path = saturate((min(kI,kJ)-1.04)*4.0);
+	float drop = lerp(Hi-Hj,hi-hj+tilt,.996*path);
+	float dBias = drop + 2.0 * vAlong;
 	bool fwd = dBias >= 0.0;
 	float hu = fwd ? hi : hj, hdn = fwd ? hj : hi;
-	float dH = abs(Hi - Hj);
+	float dH = abs(drop);
 	float mom = max(0.0, fwd ? vAlong : -vAlong);
 	float hold = C1.z;
 	float slope = dH * 1e-3 / (dist * dxm) + 0.45 * mom;
@@ -236,11 +247,18 @@ float edgeArma(float hi, float hj, float4 fi, float4 fjx, float2 vi, float2 vj, 
 	float tauY = (0.014 + 0.016 * saturate(pinAvg - 0.35)) * lerp(1.0, 0.55, saturate(kR)) + 3.0 * cfd * cfd;
 	bool ok = hu > hold && slope > 1e-5 && !(hdn < 0.5 * hold && head < need) && (10398.6 * hu * 1e-3 * slope > tauY);
 	float hm = hu * 1e-3;
-	float q = 10398.6 * hm * hm * hm / (0.0135 * (1.0 + 45.0 * cfd * cfd * cfd)) * slope;
+	float q = 10398.6 * hm * hm * hm / (0.0135 * max(.3,C3.z) * (1.0 + 45.0 * cfd * cfd * cfd)) * slope;
 	float move = (diag ? 0.35355 : 1.0) * q * C0.z / dxm * 1000.0;
 	float dHCap = dH + 0.45 * mom * dist * dxm * 1000.0;
 	move = min(min(move, (diag ? 0.0375 : 0.15) * dHCap), max(hu - hold, 0.0) * (diag ? 0.04 : 0.16));
-	move = ok ? move : 0.0;
+	move = ok ? move * rsqrt(max(1.0,C3.z)) : 0.0;
+	// Never source from void or clotted cells. Flux in each direction
+	// stays inside the existing eight-neighbour 4*.16+4*.04 budget.
+	float available=max(0,hu-hold);
+	// Keep the same residual film on the slab and in a channel.
+	float flow=min(available,dH*1.65)*(diag ? .04 : .16);
+	float fill=path*saturate(1.0-2.0*cfd)*saturate(C0.z*65.0);
+	move=max(move,flow*fill*rsqrt(max(1.0,C3.z)));
 	return fwd ? move : -move;
 }
 #endif
@@ -325,7 +343,25 @@ float edgeT(float hi, float hj, float4 fi, float4 fj, float2 vi, float2 vj, floa
 	float avail = max(hd - hret, 0.0);
 	// (per edge a donor gives at most 1/8 of its blood; thick world-patch blood 1/10, the rest is the levelling budget)
 	float T = min(avail * u * w, avail * ((hf && hd > LEV_H) ? 0.1 : 0.125));
+	#if GHMPB_SIMBODY
+	float2 donor = fwd ? fi.xy : -fjx.xy;
+	float2 dd = d / dist;
+	float slope = saturate((length(donor)-140.0)/620.0)*C13.y;
+	float dir = saturate(dot(donor,dd)*rsqrt(max(dot(donor,donor),1.0)));
+	float align = dir*dir;
+	float cap = lerp(.125,.60*align*align,.80*slope);
+	float mobile = saturate((drive - .60*Pn)/max(.65*Pn,.0001));
+	float run = max(u, .42*mobile*saturate(C0.z*22.0));
+	T = lerp(T, min(avail*run,avail*cap), slope);
+	float limit = .24 - .10*C13.y;
+	float gradient = min(hi, limit) - min(hj, limit);
+	float wick = gradient * min(.065-.017*C13.y,C0.z*(.8-.16*C13.y)) * w * C13.z * (1.0-max(cfI,cfJ));
+	wick *= lerp(1.0,.11,C13.y*saturate((length(fi.xy+fjx.xy)-220.0)/1150.0));
+	float flux = (fwd ? T : -T) + (jValid ? wick : 0.0);
+	return clamp(flux,-hj*cap,hi*cap);
+#else
 	return fwd ? T : -T;
+#endif
 }
 
 PS_OUTPUT main(PS_INPUT i)
@@ -418,7 +454,8 @@ PS_OUTPUT main(PS_INPUT i)
 #endif
 	float depI = waterDepth(uv);
 #if GHMPB_SIMBODY
-	float pinMul = pinNoise(uv) * waterPin(depI);
+	float pinMul = pinNoise(uv) * waterPin(depI) * filmPin(si.xy);
+	float3 site = tex2Dlod(NbL, float4(uv, 0, 0)).xyz;
 #else
 	float pinMul = fi.z * waterPin(depI);
 #endif
@@ -469,7 +506,10 @@ PS_OUTPUT main(PS_INPUT i)
 #if GHMPB_SIMBODY
 			float4 pj = tex2Dlod(NbL, float4(uvj, 0, 0));
 			kJ = (pj.w - 1.0) / 0.45;
-			pinJ = pinNoise(uvj) * waterPin(C14.y - pj.z);
+			pinJ = pinNoise(uvj) * waterPin(C14.y - pj.z) * filmPin(sj.xy);
+			float3 gap = (pj.xyz - site) * GHMPB_UNITS_TO_CM;
+			float bound = max(0.55, 1.55 * (fi.w + fj.w));
+			skip = C13.y > 0.0 && jValid && dot(gap, gap) > bound * bound;
 #else
 			kJ = fj.y;
 			pinJ = jValid ? fj.z * waterPin(waterDepth(uvj)) : pinMul;
@@ -747,7 +787,13 @@ PS_OUTPUT main(PS_INPUT i)
 	// viscous drag on the impact momentum (clotted blood is much more viscous)
 	float hc = max(h * 0.1, 1e-4);
 	float muS = C1.x * (1.0 + C11.y * cf * cf * cf);
-	float decay = exp(-min(3.0 * muS / (GHMPB_RHO * hc * hc) * C3.z * dt, 30.0));
+	// Floor c3.z now controls inter-cell viscosity. Keep momentum damping independent.
+#if GHMPB_ARMA_EDGES
+    float dragFactor = .5;
+#else
+    float dragFactor = C3.z;
+#endif
+    float decay = exp(-min(3.0 * muS / (GHMPB_RHO * hc * hc) * dragFactor * dt, 30.0));
 	float2 v = h > 1e-5 ? mom / h * decay : float2(0, 0);
 	v = clamp(v, -150.0, 150.0);
 
@@ -758,6 +804,9 @@ PS_OUTPUT main(PS_INPUT i)
 	float shore = saturate(1.0 + depI / 2.5);
 	float kdry = C2.z * GHMPB_DRYK(h) * (1.0 - C11.w * cf) * (1.0 - sub);
 	float kabs = C2.w * saturate(1.0 - s / max(C3.x, 1e-3)) * (1.0 - 0.7 * cf) * (1.0 - 0.85 * shore);
+	#if GHMPB_SIMBODY
+	kabs *= 1.0 + C13.z * (0.32 + 0.66 * saturate(1.0 - 4.0 * h)) * saturate(1.0 - s / max(C3.x, 1e-3));
+#endif
 	float dd = h * (1.0 - exp(-(kdry + kabs) * dt));
 	h -= dd;
 	s += dd;

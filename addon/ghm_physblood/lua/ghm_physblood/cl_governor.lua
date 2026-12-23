@@ -96,17 +96,41 @@ function V.VatDropCap()
 	return 220
 end
 
+-- A shader switch is visible across an entire patch. Debounce pressure
+-- changes and use a lower threshold to recover. Keep emergency load shedding.
+local radius, pendingRadius, pendingSince
+-- Retain wet shading nearby even at emergency pressure. Keep adaptive state unchanged.
 function V.TwoPassDist()
 	local p = V.Pressure()
-	if p >= 0.60 then return 0 end
-	if p > 0.30 then return 350 end
-	return 750
+	local now = RealTime()
+	if not radius then radius = p >= 0.60 and 0 or (p > 0.30 and 350 or 750) end
+	local target = radius
+	if p >= 0.90 then
+		radius, pendingRadius = 0, nil
+		return math.max(224, radius)
+	elseif radius == 0 then
+		if p < 0.48 then target = p < 0.24 and 750 or 350 end
+	elseif p >= 0.65 then target = 0
+	elseif radius == 750 and p > 0.36 then target = 350
+	elseif radius == 350 and p < 0.24 then target = 750 end
+	if target == radius then
+		pendingRadius = nil
+	elseif target ~= pendingRadius then
+		pendingRadius, pendingSince = target, now
+	elseif now - pendingSince >= (target < radius and 0.55 or 1.5) then
+		radius, pendingRadius = target, nil
+	end
+	return math.max(224, radius)
 end
 
 function V.BodySimHz(hz, dist, seen, d)
 	local p = Pl(dist, seen)
 	if p <= 0 then return hz end
-	local k = 1 - p * (dist > 700 and 0.85 or 0.72)
+	if seen and d and dist<700 and G.Wounds and G.Wounds.bodies then
+        local b=G.Wounds.bodies[d.ent]
+        if b and b.priorityUntil and CurTime()<b.priorityUntil then p=p*.45 end
+    end
+    local k = 1 - p * (dist > 700 and 0.85 or 0.72)
 	if not seen then k = k * (1 - 0.6 * p) end
 	return math.max(hz * k, 4)
 end

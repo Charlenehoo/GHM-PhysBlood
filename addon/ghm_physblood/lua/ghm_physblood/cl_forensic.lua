@@ -119,6 +119,7 @@ local SETTLE = Vector(0, 0, -7)
 local MIST_MATS = { "particle/particle_smokegrenade", "particle/smokesprites_0001", "particle/smokesprites_0003" }
 function F.MistCloud(pos, dir, speedUps, cone, amount, btype, expirated, sizeMul)
 	if not G.cv.mist:GetBool() or amount <= 0 then return end
+    if G.Lite and G.Lite.remix and G.Remix.Aerosol(pos,dir,speedUps,cone,amount,btype,expirated,sizeMul) then return end
 	if G.VAT and G.VAT.On and G.VAT.On() and not G.VAT.mute then
 		G.VAT.OnSpray(pos, dir, amount * (sizeMul or 1), btype)
 		if G.VAT.Ready and G.VAT.Ready("spray01") then return end
@@ -1236,11 +1237,11 @@ function F.ArterialPulse(phase)
 	return math.min(p, 1)
 end
 
-function F.Arterial(lostML, phase, strength)
+function F.Arterial(lostML, phase, strength, average)
 	local vol = math.Clamp(1 - lostML / 2200, 0.15, 1)
 	local sys = 16000 * vol ^ 1.3
 	local dia = 10700 * vol ^ 1.5
-	local pulse = F.ArterialPulse(phase)
+	local pulse = average or F.ArterialPulse(phase)
 	local P = dia * 0.4 + (sys - dia * 0.4) * pulse
 	local v = 0.8 * math.sqrt(2 * P / F.RHO) * math.min(math.sqrt(strength or 1), 1.4)
 	local hz = (1.4 + 1.0 * (1 - vol))

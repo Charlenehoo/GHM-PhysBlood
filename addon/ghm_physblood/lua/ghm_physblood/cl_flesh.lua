@@ -47,12 +47,47 @@ local function Chain(ent, key)
 	return out
 end
 
+local function movePiece(ent, gib, chain)
+    local wb = G.Wounds.bodies[ent] or G.Wounds.Body(ent)
+    if not chain or #chain == 0 then return end
+    if G.Wounds.MoveEmitters then G.Wounds.MoveEmitters(ent, gib, chain) end
+    if not wb then return end
+    local moved = G.Wounds.bodies[gib] or G.Wounds.Body(gib)
+    if moved and not moved.splitFrom then
+        local selected={}
+        for _,id in ipairs(chain) do selected[id]=true end
+        local frac=math.Clamp(#chain/math.max(1,ent:GetBoneCount()),.035,.68)
+        local split=math.max(0,wb.budget-wb.lostML)*frac
+        moved.budget,moved.lostML,moved.splitFrom=split,0,true
+        moved.dead,moved.deathTime=true,wb.deathTime or wb.corpseT0 or CurTime()
+        moved.flowPhase,moved.flowTime,moved.fleshLinked=wb.flowPhase,wb.flowTime,wb.fleshLinked
+        wb.budget=wb.budget-split
+        for i=#wb.wounds,1,-1 do
+            if selected[wb.wounds[i].bone] then moved.wounds[#moved.wounds+1]=table.remove(wb.wounds,i) end
+        end
+        for i=#FL.airways,1,-1 do
+            local air=FL.airways[i]
+            if air.ent==ent and selected[air.bone] then table.remove(FL.airways,i) end
+        end
+    end
+    if not moved then return end
+    for i = #FL.vessels, 1, -1 do
+        local v = FL.vessels[i]
+        if v.ent == ent and v.em then
+            for _, em in ipairs(moved.emitters) do
+                if v.em == em then table.remove(FL.vessels, i) break end
+            end
+        end
+    end
+end
+
 local function OnSever(ent, key, gib)
-	if not IsValid(ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return end
+    if key == "abdomen" and IsValid(gib) and gib.ghmflGore and gib.ghmflGore.bisected then return end
+	if not IsValid(ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return end
 	if G.BloodTypeOf(ent) == nil then return end
 	FL.stats.severs = FL.stats.severs + 1
-	local chain = Chain(ent, key)
-	if not chain then return end
+	local chain = IsValid(gib) and gib.ghmflGore and gib.ghmflGore.chainBones or Chain(ent,key)
+	if not chain or not chain[1] then return end
 	local root = chain[1]
 	local rm = ent:GetBoneMatrix(root)
 	if not rm then return end
@@ -77,7 +112,7 @@ local function OnSever(ent, key, gib)
 	gib.ghmpbType = t == nil and false or t
 	FL.gibs[gib] = true
 	if G.Entities.domains[ent] and G.Entities.Clone(ent, gib) then FL.stats.clones = FL.stats.clones + 1 end
-	if G.Wounds.MoveEmitters then G.Wounds.MoveEmitters(ent, gib, chain) end
+	movePiece(ent, gib, chain)
 	if S > 0 then
 		timer.Simple(0.05, function()
 			if not IsValid(gib) then return end
@@ -104,14 +139,20 @@ function FL.IsGib(e) return IsValid(e) and (e.ghmflGib == true or FL.gibs[e] == 
 --     PhysBlood arterial emitters + 3D streams modulated in real time by GHMFL's Windkessel pulse & tachycardia BPM.
 --   * Punctured lungs & cut airways emit frothy oxygenated (oxy = 1.0) cough sprays that seed bubble rafts on floor pools.
 --   * Deep cavernous craters well dark visceral blood from their lowest rim onto the body and floor below.
+local function ArterialOn()
+    return G.cv.arterial:GetBool() and G.cv.sArtery:GetFloat() > 0
+end
+
 local function OnVesselHit(ev)
-	if not ev or not IsValid(ev.ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return false end
-	local ent = ev.ent
-	local bt = G.BloodTypeOf(ent)
-	if bt == nil then return false end
+	if not ev or not IsValid(ev.ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return false end
+	if ev.arterial ~= false and not ArterialOn() then return false end
+    local ent = ev.ent
+    local bt = G.BloodTypeOf(ent)
+    if bt == nil then return false end
 	local W = G.Wounds
 	if not W or not W.Body or not W.AddEmitter then return false end
 	local b = W.Body(ent)
+        b.priorityUntil=CurTime()+.32
 	if not b then return false end
 
 	local bone = ev.bone or 0
@@ -124,7 +165,7 @@ local function OnVesselHit(ev)
 
 	local now = CurTime()
 	local scale = G.cv.fleshbleed:GetFloat() * (G.cv.bleed and G.cv.bleed:GetFloat() or 1)
-	local artMul = math.max(G.cv.sArtery and G.cv.sArtery:GetFloat() or 1, 0.25)
+	local artMul = math.max(G.cv.sArtery:GetFloat(), 0)
 	local mult = math.Clamp((ev.mult or 5.0) / 5.0, 0.5, 2.4)
 	local bpm = 85
 	if GHMFL and GHMFL.Physio and GHMFL.Physio.VitalsOf then
@@ -132,13 +173,14 @@ local function OnVesselHit(ev)
 		if vb and vb > 10 then bpm = vb end
 	end
 
-	local isArt = ev.arterial ~= false
+	if scale<=0 then return false end
+    local isArt = ev.arterial ~= false
 	local oxy = ev.aerated and 1.0 or (isArt and 0.98 or 0.48)
 	local baseRate = (isArt and 3.8 or 1.9) * mult * scale * (isArt and artMul or 1)
 	local baseJet = isArt and (U.RandRange(175, 310) * math.min(math.sqrt(artMul * mult), 1.65)) or nil
 
 	local em = W.AddEmitter(b, {
-		kind = isArt and "artery" or "weep",
+		kind = isArt and "artery" or "weep", event=ev.event,pellet=ev.pellet,rim=true,
 		name = ev.id or "artery",
 		bone = bone,
 		lpos = lp,
@@ -155,7 +197,10 @@ local function OnVesselHit(ev)
 		aerated = ev.aerated and true or nil,
 	})
 
-	local perEnt = 0
+	for _,driver in ipairs(FL.vessels) do
+        if driver.em==em then return true end
+    end
+    local perEnt = 0
 	for i = #FL.vessels, 1, -1 do
 		if FL.vessels[i].ent == ent then
 			perEnt = perEnt + 1
@@ -164,7 +209,7 @@ local function OnVesselHit(ev)
 	end
 	FL.vessels[#FL.vessels + 1] = {
 		ent = ent, btype = bt, bone = bone, lpos = lp, lnrm = ln,
-		em = em, baseRate = baseRate, baseJet = baseJet,
+		em = em, baseRate = math.max(em.rate,baseRate), baseJet = baseJet,
 		arterial = isArt, oxy = oxy, mult = mult,
 		t0 = now, stop = now + (isArt and 24 or 12),
 		streamKey = "ghmfl_v_" .. ent:EntIndex() .. "_" .. tostring(ev.idx or math.random(1, 99)),
@@ -175,7 +220,7 @@ local function OnVesselHit(ev)
 end
 
 local function OnAirwayHit(ev)
-	if not ev or not IsValid(ev.ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return end
+	if not ev or not IsValid(ev.ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return end
 	local ent = ev.ent
 	local bt = G.BloodTypeOf(ent)
 	if bt == nil then return end
@@ -233,18 +278,33 @@ local function DownRimVec(nrm)
 	return Vector(0, 0, -1)
 end
 
-local function OnFleshWound(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount)
-	if not IsValid(ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return end
+local function OnFleshWound(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount, seq, pairID, pellet)
+	if not IsValid(ent) or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return end
 	if G.BloodTypeOf(ent) == nil then return end
 	local K = GHMFL and GHMFL.K
 	if not K then return end
 	local pen = (kind == K.BULLET or kind == K.SLASH or kind == K.STAB or kind == K.BLAST)
 	if not pen then return end
-	-- Coalesce rapid multi-pellet shotgun hits (0.08 s per body) so buckshot does not multiply emitters/vessels
 	local now = CurTime()
-	if now < (ent._ghmpbFlWoundCd or 0) then return end
-	ent._ghmpbFlWoundCd = now + 0.08
-	local sev = math.Clamp((s or 1) * (fatal and 1.35 or 1.0), 0.4, 2.6)
+    local wb=G.Wounds.Body(ent)
+    local factor=G.cv.fleshbleed:GetFloat()*G.cv.bleed:GetFloat()*G.cv_sv_bleed:GetFloat()
+    if factor<=0 or not wb or wb.lostML>=wb.budget then return end
+    wb.fleshLinked=true
+    wb.priorityUntil=now+.32
+    local point = U.BoneToLocal(ent,bone or 0,wpos) or wpos
+    local sites = wb.flSites or {}
+    wb.flSites=sites
+    local key = bone or hitPart or 0
+    for _,site in ipairs(sites) do
+        if pairID and site.event==pairID and pellet==site.pellet then return end
+        if seq and seq>0 and seq==site.seq then return end
+        if not pairID and not seq and now<site.expires and key==site.key and site.pos:DistToSqr(point)<9 then return end
+    end
+    local cursor=((wb.flCursor or 0)%24)+1
+    wb.flCursor=cursor
+    sites[cursor]={key=key,pos=point,expires=now+.08,seq=seq,event=pairID,pellet=pellet}
+    local sevTag=pairID
+    local sev = math.Clamp((s or 1) * (fatal and 1.35 or 1.0), 0.4, 2.6)
 	local rimPos = wpos + DownRimVec(wnrm or -dir) * (0.75 + 0.35 * sev)
 	local vdef = hitPart and VESSEL_PARTS[hitPart]
 	if vdef then
@@ -256,7 +316,7 @@ local function OnFleshWound(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal,
 				bone = bone or 0,
 				worldPos = rimPos,
 				jetDir = jdir,
-				id = vdef.id,
+				id = vdef.id, event=sevTag,pellet=pellet,
 				arterial = vdef.arterial,
 				aerated = vdef.airway and math.random() < 0.45 or false,
 				mult = vdef.mult * math.Clamp(0.65 + 0.35 * sev, 0.7, 1.8),
@@ -278,12 +338,13 @@ local function OnFleshWound(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal,
 	local W = G.Wounds
 	if W and W.Body and W.AddEmitter and U and U.BoneToLocal then
 		local b = W.Body(ent)
+        b.priorityUntil=CurTime()+.32
 		if b then
 			local lp, ln = U.BoneToLocal(ent, bone or 0, rimPos, wnrm or -dir)
 			if lp and ln then
 				local scale = G.cv.fleshbleed:GetFloat() * (G.cv.bleed and G.cv.bleed:GetFloat() or 1)
 				W.AddEmitter(b, {
-					kind = "weep", bone = bone or 0, lpos = lp, lnrm = ln,
+					kind = "weep", event=sevTag,pellet=pellet,rim=true, bone = bone or 0, lpos = lp, lnrm = ln,
 					rate = 0.42 * sev * scale, reservoir = 16 * sev * scale, stop = CurTime() + 42,
 					surface = 0.45, radius = 0.18, oxy = 0.82,
 				})
@@ -292,27 +353,32 @@ local function OnFleshWound(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal,
 	end
 end
 
-hook.Add("GHMFL_ClientWound", "ghmpb_flesh_wound", function(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount)
-	local ok, err = pcall(OnFleshWound, ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount)
+hook.Add("GHMFL_ClientWound", "ghmpb_flesh_wound", function(ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount, seq, pairID, pellet)
+	local ok, err = pcall(OnFleshWound, ent, wpos, wnrm, dir, bone, hitPart, kind, s, fatal, amount, seq, pairID, pellet)
 	if not ok then ErrorNoHalt("[GHMPB] GHM FLESH wound bridge: " .. tostring(err) .. "\n") end
 end)
 
 hook.Add("GHMFL_ClientBisect", "ghmpb_flesh_bisect", function(ent, gib, cWorld, nWorld, boneId)
-	if not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return end
+	if not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return end
 	local ok, err = pcall(function()
 		local n = (nWorld or Vector(0, 0, 1)):GetNormalized()
-		if IsValid(ent) and G.BloodTypeOf(ent) ~= nil then
-			G.Wounds.Stump(ent, boneId or 0, cWorld, -n, A.ABDOMEN, 1.8 * G.cv.fleshbleed:GetFloat(), false)
-		end
-		if IsValid(gib) and G.BloodTypeOf(ent) ~= nil then
-			gib.ghmpbType = G.BloodTypeOf(ent)
-			FL.gibs[gib] = true
+		if IsValid(gib) and IsValid(ent) and G.BloodTypeOf(ent) ~= nil then
+            gib.ghmpbType = G.BloodTypeOf(ent)
+            FL.gibs[gib] = true
+            local piece = gib.ghmflGore
+            if piece and piece.bisected then
+                movePiece(ent, gib, piece.chainBones)
+                FL.stats.splits=(FL.stats.splits or 0)+1
+            end
 			timer.Simple(0.04, function()
 				if IsValid(gib) then
 					G.Wounds.Stump(gib, boneId or 0, cWorld, n, A.PELVIS, 1.2 * G.cv.fleshbleed:GetFloat(), true)
 				end
 			end)
 		end
+		if IsValid(ent) and G.BloodTypeOf(ent) ~= nil then
+            G.Wounds.Stump(ent, boneId or 0, cWorld, -n, A.ABDOMEN, 1.8 * G.cv.fleshbleed:GetFloat(), false)
+        end
 	end)
 	if not ok then ErrorNoHalt("[GHMPB] GHM FLESH bisect bridge: " .. tostring(err) .. "\n") end
 end)
@@ -350,9 +416,119 @@ end
 local wellTr = { mask = MASK_SOLID, filter = WellTraceFilter, output = {} }
 local nextWellScan = 0
 
+local function RimFeed(hole,fallback)
+    if G.cv.classicstains:GetBool() then
+        if fallback then return hole and .42 or .30, hole and 22 or 12 end
+        return hole and .22 or .17, hole and 14 or 9
+    end
+    local size = math.Clamp(G.cv.stainsize:GetFloat() / .89,.42,3)
+    return (hole and .11 or .084)*size, (hole and 3.2 or 1.9)*size*size
+end
+
+local metrics = {posed=0,requested=0,drawn=0,film=0,contact=0,free=0,visits=0}
+G.PairCounts=metrics
+
+local function outletSurface(ent,a)
+    local d=G.Entities and G.Entities.domains[ent]
+    if not d or not d.subs then return "skin" end
+    local part=string.lower(tostring(a.part or ""))
+    local face=part=="head" or part=="neck"
+    local extremity=part:find("hand",1,true)
+    local best,score="skin",-1
+    for _,s in ipairs(d.subs) do
+        local p=string.lower(s.path or "")
+        local head=s.face or p:find("face",1,true) or p:find("head",1,true)
+        local rank=head and (face and 4 or 0) or 1
+        if extremity and (p:find("hand",1,true) or p:find("glove",1,true)) then rank=5 end
+        if rank>score then
+            best,score=s.kind or "skin",rank
+            if best=="cloth" and (p:find("denim",1,true) or p:find("jean",1,true)) then best="denim" end
+        end
+    end
+    return best
+end
+
+local function Feed(ent,body,a,bt,vel,moving,lying,age)
+    local wn=a.nrm
+    if not wn or wn:LengthSqr()<.001 then wn=Vector(0,0,1) end
+    local dn=AnchorDownDir(ent,a.pos,wn)
+    local hole,tip=a.isHole,a.kind=="peelTip"
+    local oxy=hole and .58 or .76
+    local radius,amount=RimFeed(hole,false)
+    local runoff=(tip or a.kind=="tunnelExit") and (hole and 30 or 20) or (hole and 22 or 14)
+    if tip then amount=0 end
+    local vol=(amount+runoff)*G.Wounds.CorpseFactor(body)
+    metrics.requested=metrics.requested+vol
+    vol=math.min(vol,((body.budget or 4000)-(body.lostML or 0))*1000)
+    if vol<.05 then return end
+    if a.posed then metrics.posed=metrics.posed+1 end
+    local surface=outletSurface(ent,a)
+    local cloth=surface=="cloth" or surface=="denim"
+    local bias=surface=="denim" and 1.65 or cloth and 1.36 or surface=="metal" and .42 or 1
+    local film=math.min(vol*.82,vol*amount/(amount+runoff)*bias)
+    if film>0 and not (G.Entities and G.Entities.Impact and
+        G.Entities.Impact(ent,a.pos,wn,dn*48+Vector(0,0,-20),radius*math.sqrt(bias),film,1,0,
+            cloth and 1.85 or 2.5,.22,a.bone or U.NearestBone(ent,a.pos) or 0,{btype=bt,oxy=oxy})) then film=0 end
+    local free=vol-film
+    local contact=0
+    if not moving and (wn.z<.25 or lying and age>.8) and G.Surfaces and G.Surfaces.Impact then
+        wellTr.start=a.pos+Vector(0,0,1)
+        wellTr.endpos=a.pos-Vector(0,0,4)
+        util.TraceLine(wellTr)
+        local tr=wellTr.output
+        if tr.Hit and not tr.StartSolid and not tr.HitSky and tr.HitNormal.z>.5
+            and G.Surfaces.Impact(tr.HitPos,tr.HitNormal,Vector(0,0,-50),hole and .9 or .65,
+                free,1,0,1.05,.1,tr,oxy,bt) then
+            contact,free=free,0
+            if G.Surfaces.WellWave then G.Surfaces.WellWave(tr.HitPos,.35) end
+            FL.stats.craters=FL.stats.craters+1
+        end
+    end
+    if free>0 then
+        local pos=a.pos+wn*.32+dn*.45
+        if moving then
+            G.Particles.Spawn({pos=pos,vel=vel*.85+wn*10+VectorRand()*12+Vector(0,0,-24),
+                r=(free/4.18879)^(1/3),owner=ent,oxy=oxy,btype=bt,stretch=1.45,spin=6,ownerGrace=.2})
+        else
+            G.Particles.Hang(pos,vel+wn*6+dn*4,free,ent,oxy,bt)
+        end
+    end
+    body.lostML=(body.lostML or 0)+vol*.001
+    metrics.film,metrics.free=metrics.film+film,metrics.free+free
+    metrics.drawn,metrics.contact=metrics.drawn+vol,metrics.contact+contact
+    metrics.visits=metrics.visits+1
+end
+
+local function Service(ent,fb,anchors,bt,vel,moving,lying,now,limit,cadence)
+    local body=G.Wounds.Body(ent)
+    local n=#anchors
+    for pass=1,2 do
+        local field=pass==1 and "ghmNextRim" or "ghmNextTip"
+        local start=fb[field] or 0
+        for offset=1,n do
+            local idx=(start+offset-1)%n+1
+            local a=anchors[idx]
+            if a.pos and (a.kind=="peelTip")== (pass==2) then
+                local hist=a.hist or a.patch or fb
+                local age=a.age or now-(a.bakedAt or a.t0 or fb.touched or now)
+                local slot=FL.craterWell[hist]
+                local key=a.key or idx
+                if age<38 and (not istable(slot) or now>=(slot[key] or 0)) then
+                    if not istable(slot) then slot={} FL.craterWell[hist]=slot end
+                    slot[key]=now+U.RandRange(.45,.95)*cadence
+                    Feed(ent,body,a,bt,vel,moving,lying,age)
+                    fb[field]=idx
+                    limit=limit-1
+                    if limit==0 then return end
+                end
+            end
+        end
+    end
+end
+
 function FL.Update()
 	for e in pairs(FL.gibs) do if not IsValid(e) then FL.gibs[e] = nil end end
-	if not FL.Active() or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() then return end
+	if not FL.Active() or not G.cv.enable:GetBool() or not G.cv.flesh:GetBool() or (G.Lite and G.Lite.on) or G.cv.fleshbleed:GetFloat()<=0 or G.cv.bleed:GetFloat()<=0 or G.cv_sv_bleed:GetFloat()<=0 then return end
 	EnsurePhysioBridge()
 
 	local now = CurTime()
@@ -363,13 +539,20 @@ function FL.Update()
 		local v = FL.vessels[i]
 		local e = HandoffEnt(v.ent)
 		if e ~= v.ent then v.ent = e end
-		if not IsValid(e) or now > v.stop then
+		local body=G.Wounds.bodies[e]
+        local attached=false
+        if body then for _,em in ipairs(body.emitters) do if em==v.em then attached=true break end end end
+        if not IsValid(e) or not attached or now>v.stop or (v.arterial and not ArterialOn()) then
 			table.remove(FL.vessels, i)
 		else
 			local age = now - v.t0
 			local dead = e:IsRagdoll() and not G.LivingRagdoll(e)
 			local press, bpm = 1.0, 96
-			if P and P.VitalsOf then
+			local vb0,vp0,vl0,beat=G.Wounds.Pulse(e,now)
+            if vb0 then
+                press=vp0*(.45+.55*vl0)
+                bpm=vb0
+            elseif P and P.VitalsOf then
 				local vb, vp, vbf = P.VitalsOf(e)
 				press = math.Clamp((vp or 1) * (0.45 + 0.55 * (vbf or 1)), 0.05, 1.2)
 				if vb and vb > 5 then bpm = vb elseif vb and vb <= 0 then press = press * 0.12 end
@@ -388,11 +571,11 @@ function FL.Update()
 			end
 			if v.em then
 				v.em.pulseHz = math.max(bpm, 25) / 60
-				v.em.rate = v.baseRate * press
+				v.em.rate = v.baseRate * (vb0 and (.45+.55*vl0) or press)
 				if v.baseJet then v.em.jet = v.baseJet * (0.35 + 0.65 * press) end
 			end
-			if v.arterial and press > 0.20 and G.Streams and G.Streams.Feed and U and U.BoneToWorld then
-				local pulse = (P and P.PulseOf) and P.PulseOf(e, now) or (math.max(0, math.sin(now * bpm / 60 * 6.283)) ^ 1.6)
+			if v.arterial and ArterialOn() and press > 0.20 and G.Streams and G.Streams.Feed and U and U.BoneToWorld then
+				local pulse = beat or (P and P.PulseOf) and P.PulseOf(e, now) or (math.max(0, math.sin(now * bpm / 60 * 6.283)) ^ 1.6)
 				if pulse > 0.45 then
 					G.Streams.Feed(v.streamKey, function()
 						if not IsValid(e) then return nil end
@@ -461,68 +644,8 @@ function FL.Update()
 						local moving = vel:Length2DSqr() > 256
 						local lying = ent:IsRagdoll() and not G.LivingRagdoll(ent)
 						if ngAnchors then
-							for ai = 1, math.min(#ngAnchors, maxAnchors) do
-								local a = ngAnchors[ai]
-								if a and a.pos then
-									local wkey = a.patch or ent
-									local subk = a.key or ((a.kind or "rim") .. "_" .. ai)
-									local slot = FL.craterWell[wkey]
-									local nextT = (type(slot) == "table" and slot[subk]) or 0
-									local age = a.age or (now - (a.bakedAt or a.t0 or (a.patch and a.patch.bakedAt) or fb.touched or now))
-									if age < 38 and now >= nextT then
-										if type(slot) ~= "table" then slot = {} FL.craterWell[wkey] = slot end
-										slot[subk] = now + U.RandRange(0.45, 0.95) * anchorCadence
-										local wn = a.nrm
-										if not wn or wn:LengthSqr() < 1e-4 then
-											wn = a.pos - ent:WorldSpaceCenter()
-											if wn:LengthSqr() > 1e-4 then wn:Normalize() else wn = Vector(0, 0, 1) end
-										end
-										local dn = AnchorDownDir(ent, a.pos, wn)
-										local kind = a.kind or "rim"
-										local isHole = a.isHole and true or false
-										local oxy = isHole and 0.58 or 0.76
-										local ab = a.bone or (U.NearestBone and U.NearestBone(ent, a.pos)) or 0
-										if kind ~= "peelTip" and G.Entities and G.Entities.Impact then
-											G.Entities.Impact(ent, a.pos, wn, dn * 48 + Vector(0, 0, -20), isHole and 0.22 or 0.17,
-												isHole and 14 or 9, 1, 0, 2.5, 0.22, ab, { btype = bt, oxy = oxy })
-										end
-										local directPool = false
-										local maxGap = (lying and age > 0.8) and 14.0 or 4.0
-										if not moving and (wn.z < 0.25 or (lying and age > 0.8)) then
-											wellTr.start = a.pos + Vector(0, 0, 1)
-											wellTr.endpos = a.pos - Vector(0, 0, maxGap + 1.5)
-											util.TraceLine(wellTr)
-											local r = wellTr.output
-											local gap = (r and r.Hit) and (a.pos.z - r.HitPos.z) or math.huge
-											if r and r.Hit and not r.StartSolid and not r.HitSky and r.HitNormal.z > 0.5 and gap < maxGap and G.Surfaces and G.Surfaces.Impact then
-												local runoffScale = (wn.z < 0.25 and gap < 4.0) and 1.0 or 0.55
-												G.Surfaces.Impact(r.HitPos, r.HitNormal, Vector(0, 0, -50), (isHole and 0.9 or 0.65) * (0.75 + 0.25 * runoffScale),
-													(isHole and 26 or 14) * runoffScale, 1, 0, 1.05, 0.1, r, isHole and 0.54 or 0.68, bt)
-												if G.Surfaces.WellWave then G.Surfaces.WellWave(r.HitPos, 0.35 * runoffScale) end
-												FL.stats.craters = FL.stats.craters + 1
-												directPool = (wn.z < 0.25 and gap < 4.0)
-											end
-										end
-										if not directPool then
-											local dropPos = a.pos + wn * 0.6 + dn * 0.8
-											local isTip = (kind == "peelTip" or kind == "tunnelExit")
-											if moving then
-												if G.Particles and G.Particles.Spawn then
-													G.Particles.Spawn({
-														pos = dropPos, vel = vel * 0.85 + wn * 10 + VectorRand() * 12 + Vector(0, 0, -24),
-														r = U.RandRange(1.1, 1.85), owner = ent, oxy = oxy, btype = bt,
-														stretch = 1.45, spin = 6, ownerGrace = 0.2,
-													})
-												end
-											elseif G.Particles and G.Particles.Hang then
-												local hangVol = isTip and (isHole and 30 or 20) or (isHole and 22 or 14)
-												G.Particles.Hang(dropPos, vel + wn * 6 + dn * 4, hangVol, ent, oxy, bt)
-											end
-										end
-									end
-								end
-							end
-						elseif patches and #patches > 0 then
+							Service(ent,fb,ngAnchors,bt,vel,moving,lying,now,maxAnchors,anchorCadence)
+                  elseif patches and #patches > 0 then
 							for pi = 1, math.min(#patches, 8) do
 								local p = patches[pi]
 								if p and p.built and not p.dead and ((p.holes or 0) > 0 or #(p.wounds or {}) >= 1) then
@@ -541,11 +664,11 @@ function FL.Update()
 											local isHole = (p.holes or 0) > 0
 											local oxy = isHole and 0.56 or 0.72
 											if G.Entities and G.Entities.Impact then
-												G.Entities.Impact(ent, rimLow, wn, dn * 50 + Vector(0, 0, -25), isHole and 0.42 or 0.30,
-													isHole and 22 or 12, 1, 0, 1.85, 0.2, p.ref, { btype = bt, oxy = oxy })
+												local radius, amount = RimFeed(isHole,true)
+                    G.Entities.Impact(ent, rimLow, wn, dn * 50 + Vector(0, 0, -25), radius, amount, 1, 0, 1.85, 0.2, p.ref, { btype = bt, oxy = oxy })
 											end
 											local directPool = false
-											local maxGap = (lying and age > 0.8) and 14.0 or 4.0
+											local maxGap = 4.0
 											if not moving and (wn.z < 0.25 or (lying and age > 0.8)) then
 												wellTr.start = rimLow + Vector(0, 0, 1)
 												wellTr.endpos = rimLow - Vector(0, 0, maxGap + 1.5)
@@ -558,7 +681,7 @@ function FL.Update()
 														(isHole and 26 or 14) * runoffScale, 1, 0, 1.05, 0.1, r, isHole and 0.54 or 0.68, bt)
 													if G.Surfaces.WellWave then G.Surfaces.WellWave(r.HitPos, 0.35 * runoffScale) end
 													FL.stats.craters = FL.stats.craters + 1
-													directPool = (wn.z < 0.25 and gap < 4.0)
+													directPool = true
 												end
 											end
 											if not directPool then

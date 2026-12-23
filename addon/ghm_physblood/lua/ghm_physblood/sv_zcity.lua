@@ -138,8 +138,8 @@ cvars.AddChangeCallback("ghmpb_sv_hook_priority", function() PR.Apply() end, "gh
 hook.Add("Ragdoll_Create", "ghmpb_zcity", function(ply, rag)
 	if not IsValid(ply) or not IsValid(rag) or not ply:IsPlayer() then return end
 	if ply:GetNW2Int("ghmpb_blood", -2) == -2 and G.Setup then G.Setup(ply) end
-	local bc = ply:GetNW2Int("ghmpb_blood", -2)
-	if bc ~= -2 then rag:SetNW2Int("ghmpb_blood", bc) end
+	local bt = G.BloodTypeOf(ply)
+	rag:SetNW2Int("ghmpb_blood", bt and (-10 - bt) or DONT_BLEED)
 	rag.ghmpbHandled = true
 	if G.TrackRag then G.TrackRag(rag) end
 	if G.Hist then G.Hist.OnCorpse(ply, rag) end

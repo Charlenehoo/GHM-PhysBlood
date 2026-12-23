@@ -1,0 +1,55 @@
+GHM PhysBlood 2.1.17 | RTX Remix companion for Windows x64
+
+Install the Steam Workshop addon first
+https://steamcommunity.com/sharedfiles/filedetails/?id=3824094759
+
+If your RTX client disables Workshop, extract your downloaded PHYSblood GMA with gmad into garrysmod/addons/ghm_physblood in that client. Keep only one copy active.
+
+Close the game. Back up any previous PHYSblood Remix module and material folder. Merge garrysmod and rtx-remix from this ZIP into the root of your RTX game, next to its existing garrysmod folder.
+
+The two installed paths are
+  garrysmod/lua/bin/gmcl_ghmpb_remix_win64.dll
+  rtx-remix/mods/ghm_physblood/
+
+You need a working Windows x64 GMod RTX client with ray tracing enabled and a D3D11 feature level 11 device. Tested with the Xenthio client and Remix API 0.5.2. The companion leaves the runtime and global RTX settings alone. The Workshop addon alone supports compatibility rendering.
+
+Checking the installation
+Enable ray tracing using GMod RTX's controls. Start a local Sandbox map, create a pool or a wall splatter, face it and run ghmpb_remix_info. Look for active true, Remix 0.5.2, D3D11 CS5 and increasing draw counts. A message about a missing optional droplet solver is separate from the Remix module.
+
+Console controls
+  ghmpb_render_mode 0    Automatic detection
+  ghmpb_render_mode 3    Force the Remix renderer
+  ghmpb_render_mode 2    Original Lite renderer
+  ghmpb_remix_gpu 1      GPU pools and walls when the host reports ray tracing on
+  ghmpb_remix_gpu 0      Compatibility pools and wall stains
+  ghmpb_remix_gpu 2      Force native rendering if the live RTX switch has left the saved setting off
+  ghmpb_remix_walls 1    Enable wet wall splats and flowing film (default)
+  ghmpb_remix_walls 0    Use compatibility wall stains and keep GPU pools
+  ghmpb_mist 1            Master switch for airborne mist and mist deposits
+  ghmpb_remix_aerosol 1  Use the native mist pass. Set to 0 for the existing particle effect
+  ghmpb_remix_relief 1   Use the local material maps. Set to 0 for the original surface guidance for new impacts
+  ghmpb_menu             Open Quality for renderer and surface controls
+
+Keep GPU mode at 1 for normal use. Mode 2 does not turn on ray tracing. Switch back to 1 if you disable ray tracing. Changing the renderer clears existing blood. Changing GPU modes restarts the floor simulation from the current pool volumes.
+
+Wall impacts
+New, larger hits on vertical brush surfaces use an asymmetric splash. The direction of a glancing strike affects the long streaks. Drips start near the smaller wet center. The simulation still accounts for the original impact once. Small drops retain their compact shape. Wet and dry rendering share the same arrangement. Enable the Remix renderer and create fresh impacts to see the change. The earlier floor, mist and body rendering remain in place. The original source of a decal matters. Other addons can draw their own circular splashes.
+
+After enabling the effect, create fresh splashes. In ghmpb_remix_info, look for rising wall marks, reads and draws under "walls". Printed counters accumulate until the renderer restarts. Disabling the effect clears the native layer. Existing stains remain, and the next impact starts a new layer after you switch it back on.
+
+Open Splatter to change the mist and surface settings. Create fresh impacts after switching. The native mist pass batches moving droplets and a thin translucent haze in one mesh across all active bursts. This is a visual approximation of mist. Each burst expands in the emission direction, then slows and fades with an added downward drift. The visual pass uses a separate random sequence. Existing physical droplets and forensic impacts still handle deposits. At most 32 bursts and 2048 visual particles are active at once. The burst probes nearby static brush surfaces at emission time. Moving bodies, thin geometry and props can still intersect some mist. A disabled or missing native pass falls back to the original effects.
+
+Surface support
+PHYSblood reads local text mod.usda files and nested subLayers at startup. It matches the original VTF mip to the replacement material hash. Supported height and roughness textures use local relative DDS paths and unsigned BC4 or R8 data with a small mip. Restart after changing packs. The native reader skips ambiguous, inaccessible or unsupported paths. It cannot inspect live Remix overrides or resolve all USD variants, material transforms, binary layers or pack priorities. It does not install any replacement map textures.
+
+Enable surface detail and wicking for wall guidance. Once the BSP lookup is ready, height differences can guide the drips downhill along recessed areas. Roughness changes flow resistance. The pool samples nearby brush materials on a coarse grid and then samples the matching maps for the 64 by 64 solver. A roughness-only surface has no simulated height. Impacts before the map lookup is ready may still use the original material. Some drips can cross mortar and narrow transitions remain approximate. Ordinary Source materials keep the earlier guidance.
+
+In ghmpb_remix_info, indexed counts material keys with local maps, maps counts loaded profiles, samples counts wall lookups and bed and rough count sampled floor cells. All depend on actual replacement materials on the current map. Check mist bursts, alive and draws during an impact. After the spray has settled, alive and mesh should both be zero.
+
+The separate wall compute shader transports wet film along those paths and dries thin deposits first. The wall mesh tapers into the surface and uses its own wetness and roughness response. The budget of 48 wall tiles is separate from the 16 floor pools. Older areas may revert to base stains when those tiles are reused. Irregular or very large splats, tiny specks and unsupported surfaces can keep the compatibility renderer. Nearly edge-on views may show strong sky reflections.
+
+Floor pools
+The compute shader simulates the floor film. The native module submits a thickness-shaded mesh and a second refractive surface for wet areas to Remix. A busy readback leaves the previous mesh visible. The refractive index and layer spacing are tuned for this renderer. The existing Lite system still handles world traces, merges, droplets and contact with bodies. The GPU module handles up to 16 visible pools at a time on mostly horizontal surfaces. Other pools keep the compatibility renderer. Per-pool simulation uses a 64 by 64 grid, surface coefficients and slope. After about 90 frames out of view, a tile can be recycled. The next view reconstructs its shape from the pool state. The original pool drying timer limits the lifetime of the wet coat. Ground microgeometry, mixed-fluid optics and screen-space caustics from the original shader are simplified or absent. Wet color uses a four-band Kubelka-Munk lookup with eight fluid types, eight red oxygen levels and interpolated depth and wetness. Each pool uses its dominant blood type. Ray-traced reflections depend on the sky and lighting. Model marks project onto the original skinned mesh and can differ on replaced models.
+
+Removal
+Close GMod RTX and move the two paths listed above outside the game folder. Restore any backups. Leave the Workshop addon installed for compatibility mode.

@@ -10,6 +10,7 @@ R.pendingByIdx = R.pendingByIdx or {}
 -- (1.26.8) bodies this client lost lately (index -> blood type, false = does not bleed): a hit that comes after its
 -- NPC is gone still throws blood of the right colour
 R.goneByIdx = R.goneByIdx or {}
+R.birth = R.birth or {}
 hook.Add("EntityRemoved", "ghmpb_gone", function(ent, fullUpdate)
 	if fullUpdate or not IsValid(ent) then return end
 	if not (ent:IsNPC() or ent:IsPlayer() or (ent.IsNextBot and ent:IsNextBot())) then return end
@@ -56,7 +57,13 @@ end
 hook.Add("OnEntityCreated", "ghmpb_idxlink", function(ent)
 	if not IsValid(ent) then return end
 	local idx = ent:EntIndex()
-	if not idx or idx <= 0 or R.ragByIdx[idx] == nil then return end
+	if not idx or idx<=0 then return end
+    R.birth[idx]=(R.birth[idx] or 0)+1
+    if not ent:IsRagdoll() and (ent:IsNPC() or ent:IsPlayer() or ent:IsNextBot()) then
+        R.pendingByIdx[idx]=nil
+        R.goneByIdx[idx]=nil
+    end
+    if R.ragByIdx[idx]==nil then return end
 	if R.ragByIdx[idx] == ent or R.ragIdxOwner[idx] == ent then return end
 	UnlinkIdx(idx)
 	G.DiagCount("bodies: a new entity took a dead body's index (link dropped)")
@@ -84,7 +91,7 @@ local function FlushPending(idx, rag, owner)
 			if ev.kind == "hit" then
 				R.WatchDecals(rag)
 				local ok, err = pcall(G.Wounds.OnHit, rag, ev.pos, ev.dir, ev.dmg, ev.dmgtype, ev.hg, ev.fatal,
-					IsValid(ev.attacker) and ev.attacker or nil, nil, ev.blastPos, ev.worldDone, idx)
+					IsValid(ev.attacker) and ev.attacker or nil, nil, ev.blastPos, ev.worldDone, idx, ev.pairID)
 				if not ok then ErrorNoHalt("[GHMPB] OnHit(queued): " .. tostring(err) .. "\n") end
 			elseif ev.kind == "death" then
 				local ok, err = pcall(G.Wounds.OnDeath, rag, nil, ev.bloodless, nil, idx)
@@ -96,6 +103,10 @@ end
 
 function R.Transfer(from, to, living, fromIdx)
 	if not IsValid(to) then return end
+	if to:IsRagdoll() and (G.IsFlowNPC(from) or (G.Wounds.bodies[from] and G.Wounds.bodies[from].npcFlow)
+		or (G.Entities.domains[from] and G.Entities.domains[from].npcFlow)) then
+		to.ghmpbNPCFlow = true
+	end
 	if G.Lite and G.Lite.on and from ~= nil then G.Lite.Transfer(from, to) end
 	local moved = false
 	if from and G.Entities.domains[from] then moved = G.Entities.Transfer(from, to, living) end
@@ -209,6 +220,7 @@ net.Receive("ghmpb_hit", function()
 	local attacker = net.ReadEntity()
 	local blastPos = net.ReadBool() and net.ReadVector() or nil
 	local entIdx = net.BytesLeft() >= 2 and net.ReadUInt(16) or 0
+	local pairID = net.BytesLeft() >= 4 and net.ReadUInt(32) or nil
 	G.DiagCount("net: hit messages")
 	if G.ZC then G.ZC.lastHitT = CurTime() G.ZC.lastHitPos = pos end
 	if G.Battle then G.Battle.OnHit() end
@@ -237,7 +249,7 @@ net.Receive("ghmpb_hit", function()
 		if entIdx > 0 then
 			local q = R.pendingByIdx[entIdx] or {}
 			q[#q + 1] = { kind = "hit", pos = pos, dir = dir, dmg = dmg, dmgtype = dmgtype, hg = hg, fatal = fatal,
-				attacker = attacker, blastPos = blastPos, worldDone = worldDone, t = CurTime() }
+				pairID = pairID, attacker = attacker, blastPos = blastPos, worldDone = worldDone, t = CurTime() }
 			R.pendingByIdx[entIdx] = q
 			return
 		end
@@ -245,7 +257,7 @@ net.Receive("ghmpb_hit", function()
 		return
 	end
 	if ent:GetPos():DistToSqr(EyePos()) > (G.LIVE_RANGE + 1500) ^ 2 then G.DiagCount("net: hit too far away") return end
-	local ok, err = pcall(G.Wounds.OnHit, ent, pos, dir, dmg, dmgtype, hg, fatal, IsValid(attacker) and attacker or nil, nil, blastPos, nil, entIdx)
+	local ok, err = pcall(G.Wounds.OnHit, ent, pos, dir, dmg, dmgtype, hg, fatal, IsValid(attacker) and attacker or nil, nil, blastPos, nil, entIdx, pairID)
 	if not ok then G.DiagCount("error: OnHit") G.Diag.lastError = tostring(err) ErrorNoHalt("[GHMPB] OnHit: " .. tostring(err) .. "\n") end
 end)
 
@@ -344,44 +356,64 @@ local rbNext = 0
 local pending = nil
 R.RB_DELAY = 4
 
+local accumulatorList,seen={},{}
 local function ClearAccumulators(tiles)
-	if #tiles == 0 then return end
-	local cleared = {}
-	for _, t in ipairs(tiles) do
-		local s, cur
-		if t.kind == "entity" and t.sub then
-			s, cur = t.sub.slot, t.sub.cur
-		elseif t.kind == "patch" and t.p then
-			s, cur = t.p.slot, t.p.cur
-		end
-		if s and cur and not cleared[s] then
-			cleared[s] = true
-			local acRT = s.ac[cur]
-			if acRT then
-				render.PushRenderTarget(acRT)
-				render.OverrideAlphaWriteEnable(true, false)
-				render.OverrideBlend(true, BLEND_ZERO, BLEND_SRC_COLOR, BLENDFUNC_ADD, BLEND_ZERO, BLEND_ONE, BLENDFUNC_ADD)
-				render.SetMaterial(GPU.Blit())
-				GPU.FullQuad(acRT:Width(), acRT:Height(), { 0, 0, 1, 1 })
-				render.OverrideBlend(false)
-				render.OverrideAlphaWriteEnable(false)
-				render.PopRenderTarget()
-			end
+	local n=0
+	for _,tile in ipairs(tiles) do
+		local item=tile.sub or tile.p
+		local s=item and item.slot
+		if s and item.cur and s.ac[item.cur] and not seen[s] then
+			seen[s]=true
+			n=n+1
+			accumulatorList[n]=s.ac[item.cur]
 		end
 	end
+	for slot in pairs(seen) do seen[slot]=nil end
+    if n==0 then return end
+    local blit=GPU.Blit()
+	local batch=render.SetRenderTarget and not GPU.isDX11
+	local size
+	local function finish()
+		if not size then return end
+		if batch then cam.End2D() end
+		render.OverrideBlend(false)
+		render.OverrideAlphaWriteEnable(false)
+		render.PopRenderTarget()
+		size=nil
+	end
+	for i=1,n do
+		local rt=accumulatorList[i]
+		accumulatorList[i]=nil
+		if batch and size==rt:Width() then
+			render.SetRenderTarget(rt)
+		else
+			finish()
+			render.PushRenderTarget(rt)
+			render.OverrideAlphaWriteEnable(true,false)
+			render.OverrideBlend(true,BLEND_ZERO,BLEND_SRC_COLOR,BLENDFUNC_ADD,BLEND_ZERO,BLEND_ONE,BLENDFUNC_ADD)
+			if batch then cam.Start2D() end
+			size=rt:Width()
+		end
+		render.SetMaterial(blit)
+		GPU.ClearRun(rt,batch)
+	end
+	finish()
 end
 
 local CANARY = { 0.5, 0.25, 0.75, 1 }
 R.canaryFails = R.canaryFails or 0
 local function CanaryXY() return GPU.READBACK - 1, GPU.READBACK - 2 end
 local canaryRT, canaryMat
-local function DrawCanary(W)
+local function EnsureCanary()
 	if not canaryMat then
 		canaryRT = GPU.RT("canary", 4, 4)
 		canaryMat = GPU.Mat("canary", "clip_vs30", "peek_ps30", { ["$basetexture"] = canaryRT:GetName(), ["$tcsize0"] = 4, ["$tcsize1"] = 4 })
 		GPU.SetC(canaryMat, 0, 1, 1, 1, 1)
 		GPU.SetC(canaryMat, 1, 0, 0, 0, 0)
 	end
+end
+local function DrawCanary(W)
+	EnsureCanary()
 	local cx, cy = CanaryXY()
 	render.SetMaterial(canaryMat)
 	GPU.Quads(W, W, { { cx, cy, cx + 1, cy + 1, { 0.5, 0.5, 0, 0 } } })
@@ -426,11 +458,17 @@ local function HasReadbackWork()
 	return false
 end
 
+local function ReduceTiles(tiles)
+	G.Entities.Reduce(tiles)
+	G.Surfaces.Reduce(tiles)
+end
+
 local function ReadbackDraw()
 	if not HasReadbackWork() then return end
 	local P = G.Prof
 	local t = SysTime()
-	local tiles = {}
+	local tiles = R.spareTiles or {}
+    R.spareTiles=nil
 	local rt = GPU.Readback()
 	local S, E = G.Surfaces, G.Entities
 	lastRbSurfSeq = S and (S.simStepSeq or 0) or 0
@@ -438,8 +476,10 @@ local function ReadbackDraw()
 	if canaryRT then GPU.ClearTo(canaryRT, CANARY[1], CANARY[2], CANARY[3], CANARY[4]) end
 	render.PushRenderTarget(rt)
 	render.Clear(0, 0, 0, 0)
-	E.Reduce(tiles)
-	S.Reduce(tiles)
+	if not GPU.isDX11 then cam.Start2D() end
+	local ok,err=pcall(ReduceTiles,tiles)
+	if not GPU.isDX11 then cam.End2D() end
+	if not ok then render.PopRenderTarget() error(err) end
 	if S.AlbedoTiles then S.AlbedoTiles(tiles) end
 	local probes = G.Smear and G.Smear.DrawProbes()
 	local hasWork = #tiles > 0 or probes
@@ -458,17 +498,27 @@ local function ReadbackDraw()
 	P.Count("rb tiles", #tiles)
 end
 
-local function ReadbackRead()
+local function CaptureTileBuffer()
+	local t=SysTime()
+	render.PushRenderTarget(GPU.Readback())
+	local ok,err=pcall(render.CapturePixels)
+	render.PopRenderTarget()
+	if not ok then error(err) end
+	local waited=(SysTime()-t)*1000
+	if G.Gov then G.Gov.rbMs=G.Gov.rbMs*.5+waited*.5 end
+	G.Prof.Lap(".rb capture (gpu wait)",t)
+end
+
+-- Store numeric offsets only. A finished batch cannot retain an entity or a patch.
+local rbSamples,rbFlows,rbEdges={},{},{}
+local function ReadbackRead(captured)
 	local pd = pending
 	pending = nil
 	local P = G.Prof
-	local t = SysTime()
-	local tiles = pd.tiles
+	if not captured then CaptureTileBuffer() end
+	local t=SysTime()
+	local tiles=pd.tiles
 	render.PushRenderTarget(GPU.Readback())
-	render.CapturePixels()
-	local waited = (SysTime() - t) * 1000
-	if G.Gov then G.Gov.rbMs = G.Gov.rbMs * 0.5 + waited * 0.5 end
-	t = P.Lap(".rb capture (gpu wait)", t)
 	if pd.probes then G.Smear.ReadProbes(pd.probes) end
 	do
 		local cx, cy = CanaryXY()
@@ -486,18 +536,26 @@ local function ReadbackRead()
 		end
 	end
 	local drips, flows = 0, 0
-	local results, edges = {}, {}
-	for _, t in ipairs(tiles) do
+	local used,nFlows,nEdges=0,0,0
+	local uv={0,0}
+    local pixel=render.ReadPixel
+	local N=GPU.TILE-1
+	for tileIndex, t in ipairs(tiles) do
 		if t.kind == "albedo" then G.Surfaces.AlbedoRead(t) else
-		for y = 0, GPU.TILE - 1 do
-			for x = 0, GPU.TILE - 1 do
-				local r, g, b, a = render.ReadPixel(t.x0 + x, t.y0 + y)
+		for y=t.y0,t.y0+N do
+			for x=t.x0,t.x0+N do
+				local r,g,b,a=pixel(x,y)
 				if r and r > 1 then
 					local v = r / 255
 					local vol = v * v * t.volNorm
-					if vol > 2.5 then results[#results + 1] = { t, vol, g / 255, b / 255, (a or 0) / 255 } end
-					-- (1.26.13) any run-off through a patch's border, however little (G.Surfaces.EdgeSeen)
-					if t.kind == "patch" and (a or 0) > 76 then edges[#edges + 1] = { t, vol, g / 255, b / 255, (a or 0) / 255 } end
+					local edge=t.kind=="patch" and (a or 0)>76
+					if edge or vol>2.5 then
+						local i=used+1
+						rbSamples[i],rbSamples[i+1],rbSamples[i+2],rbSamples[i+3],rbSamples[i+4]=tileIndex,vol,g/255,b/255,(a or 0)/255
+						used=used+5
+						if vol>2.5 then nFlows=nFlows+1 rbFlows[nFlows]=i end
+						if edge then nEdges=nEdges+1 rbEdges[nEdges]=i end
+					end
 				end
 			end
 		end
@@ -505,8 +563,9 @@ local function ReadbackRead()
 	end
 	render.PopRenderTarget()
 	t = P.Lap(".rb read pixels", t)
-	for _, res in ipairs(results) do
-		local t, vol = res[1], res[2]
+	for j=1,nFlows do
+		local i=rbFlows[j]
+		local t,vol=tiles[rbSamples[i]],rbSamples[i+1]
 		if t.kind == "entity" then
 			if IsValid(t.ent) and G.Entities.domains[t.ent] == t.d then
 				local d = t.d
@@ -516,33 +575,38 @@ local function ReadbackRead()
 				local v = math.min(vol, d.dripTok)
 				if v > 2.5 then
 					d.dripTok = d.dripTok - v
-					local pos = t.origin + t.bmin + Vector(res[3] * t.bsize.x, res[4] * t.bsize.y, res[5] * t.bsize.z)
+					local pos = t.origin + t.bmin + Vector(rbSamples[i+2] * t.bsize.x, rbSamples[i+3] * t.bsize.y, rbSamples[i+4] * t.bsize.z)
 					local vel = t.ent:GetVelocity() * 0.9 + Vector(0, 0, -6)
 					G.Particles.Hang(pos, vel, v, t.ent, d.oxy, G.Smear and G.Smear.TypeAt(d, t.ent, pos) or d.btype)
 					drips = drips + 1
 				end
 			end
 		elseif G.Surfaces.patches[t.key] == t.p then
-			G.Surfaces.HandleOutflow(t.p, { res[3], res[4] }, vol, res[5])
+			uv[1],uv[2]=rbSamples[i+2],rbSamples[i+3]
+            G.Surfaces.HandleOutflow(t.p, uv, vol, rbSamples[i+4])
 			flows = flows + 1
 		end
 	end
 	if G.Surfaces.EdgeSeen then
-		for _, e in ipairs(edges) do
-			local t = e[1]
-			if G.Surfaces.patches[t.key] == t.p then G.Surfaces.EdgeSeen(t.p, { e[3], e[4] }, e[2], e[5]) end
+		for j=1,nEdges do
+			local i=rbEdges[j]
+			local t=tiles[rbSamples[i]]
+			if G.Surfaces.patches[t.key] == t.p then uv[1],uv[2]=rbSamples[i+2],rbSamples[i+3] G.Surfaces.EdgeSeen(t.p, uv, rbSamples[i+1], rbSamples[i+4]) end
 		end
 	end
+	if used>40960 then rbSamples,rbFlows,rbEdges={},{},{} end
 	R.stats.readbacks = R.stats.readbacks + 1
 	R.stats.drips = R.stats.drips + drips
 	R.stats.flows = R.stats.flows + flows
 	R.stats.tiles = #tiles
+    for i=#tiles,1,-1 do tiles[i]=nil end
+    R.spareTiles=tiles
 end
 
 R.rbReadAt = "pre"
-local function MaybeRead()
+local function MaybeRead(captured)
 	if pending and FrameNumber() - pending.frame >= R.RB_DELAY then
-		local ok, err = pcall(ReadbackRead)
+		local ok, err = pcall(ReadbackRead, captured)
 		if not ok then pending = nil G.Diag.lastError = tostring(err) ErrorNoHalt("[GHMPB] readback: " .. tostring(err) .. "\n") end
 	end
 end
@@ -553,6 +617,12 @@ hook.Add("PreRender", "ghmpb_readback", function()
 	if preRbFrame == f then return end
 	preRbFrame = f
 	if not Enabled() then return end
+	-- Capture the completed atlas before queuing new stamp passes.
+	-- FlushPending does not capture pixels. Consume samples in the usual order.
+	local captured=false
+	if pending and R.rbReadAt=="pre" and f-pending.frame>=R.RB_DELAY and not GPU.isDX11 then
+		captured=pcall(CaptureTileBuffer)
+	end
 	if G.Surfaces and G.Surfaces.FlushPending then
 		local t0 = SysTime()
 		G.Surfaces.FlushPending()
@@ -560,7 +630,7 @@ hook.Add("PreRender", "ghmpb_readback", function()
 	end
 	if R.rbReadAt ~= "pre" or not pending then return end
 	local t = SysTime()
-	MaybeRead()
+	MaybeRead(captured)
 	G.Prof.Lap("readback", t)
 end)
 
@@ -591,7 +661,40 @@ local function RunSurfUpdate()
 	G.Surfaces.Update(simDt)
 	if G.Surfaces.UpdateVisibleNormals then G.Surfaces.UpdateVisibleNormals(simNow) end
 end
-local function RunMatTable() GPU.UploadMatTable() end
+local function RunMatTable()
+	GPU.MatTable()
+	GPU.UploadMatTable()
+end
+
+local function PrepareReadback()
+	GPU.Readback()
+	EnsureCanary()
+	GPU.ClearTo(canaryRT, CANARY[1], CANARY[2], CANARY[3], CANARY[4])
+end
+local function PrepareSurfaces()
+	G.Surfaces.PrepareMaterials()
+	G.Surfaces.WarmSlot(1)
+end
+local function PrepareEntities()
+	G.Entities.NoDraw()
+end
+local function PrepareDrops()
+	if G.Particles and G.Particles.PrepareDrops then G.Particles.PrepareDrops() end
+end
+local function FilmPass(n)
+	return function() G.Surfaces.PrepareFilm(n) end
+end
+local startup
+hook.Add("InitPostEntity", "ghmpb_prepare_film", function()
+	if Enabled() and not (G.Lite and G.Lite.on) then
+		startup = { RunMatTable, PrepareReadback, PrepareEntities, G.Entities.PreparePin, PrepareSurfaces, FilmPass(1), FilmPass(2), FilmPass(3), FilmPass(4), FilmPass(5), PrepareDrops }
+		if not GPU.isDX11 then
+			for i=0,79,8 do
+				startup[#startup+1]=function() GPU.PrepareTiles(i) end
+			end
+		end
+	end
+end)
 local function RunDustGpu() G.Dust.GpuPass() end
 local function RunReadback()
 	if R.rbReadAt ~= "pre" then MaybeRead() end
@@ -638,14 +741,30 @@ local function RunPostSim()
 	local needDust = (D and D.queue and next(D.queue) ~= nil) or false
 	local needRB = (R.rbReadAt ~= "pre" and pending ~= nil and FrameNumber() - pending.frame >= R.RB_DELAY)
 		or (not pending and now >= rbNext and HasReadbackWork())
-	if not (needEnt or needSurf or needMat or needDust or needRB) then return end
+	local prepare
+	if startup then
+		if hasBlood or (G.Lite and G.Lite.on) then startup = nil
+		elseif IsValid(LocalPlayer()) and not render.GetRenderTarget() then
+			prepare = table.remove(startup, 1)
+			if #startup == 0 then startup = nil end
+		end
+	end
+	if not (prepare or needEnt or needSurf or needMat or needDust or needRB) then return end
 	cam.Start3D(EyePos(), EyeAngles())
 	local clip = render.EnableClipping(false)
 	simErrs = nil
 	local t2 = SysTime()
 	if needEnt then RunPart(RunEntUpdate) t2 = P.Lap("bodies:gpu", t2) end
 	if needSurf then RunPart(RunSurfUpdate) t2 = P.Lap("world:gpu", t2) end
-	if needMat then RunPart(RunMatTable) end
+	if prepare or needMat then
+		local failures = simErrs and #simErrs or 0
+		RunPart(prepare or RunMatTable)
+		if simErrs and #simErrs > failures then
+			if not prepare or prepare == RunMatTable then GPU.matTableDirty = true end
+			startup = nil
+		end
+		t2 = P.Lap("materials", t2)
+	end
 	if needDust then RunPart(RunDustGpu) t2 = P.Lap("dust:gpu", t2) end
 	if needRB then
 		RunPart(RunReadback)
@@ -746,6 +865,10 @@ local function DrawSplats()
 	return tonumber(res) or 0
 end
 local function DrawLayers(rt, main)
+	-- The refraction view and the main camera can share a FrameNumber but
+	-- sample different scene buffers. Reuse copies only inside this draw.
+	R.copyFrame = nil
+	GPU.fbBlurFrame = nil
 	G.DiagCount("frames: blood drawn")
 	if rt == nil then DrawSplats() end
 	if G.Lite and G.Lite.on then
@@ -771,7 +894,8 @@ local function DrawLayers(rt, main)
 		end
 	end
 	local E = G.Entities
-	local drawStatic = main and E.DrawStatic or E.RawDrawStatic
+	local view=main and E.filteredDraw and {pairColor=true} or nil
+    local drawStatic = main and E.DrawStatic or E.RawDrawStatic
 	local drawOverlays = main and E.DrawOverlays or E.RawDrawOverlays
 	local P = G.Prof
 	local ok, err = pcall(function()
@@ -794,8 +918,10 @@ local function DrawLayers(rt, main)
 			end
 			if staticW then staticDrawn = staticDrawn + (G.Surfaces.DrawStatic() or 0) t = P.Lap("draw:world old", t)
 			else P.Count("world old drawn", 0) end
-			if staticB then staticDrawn = staticDrawn + (drawStatic() or 0) t = P.Lap("draw:bodies old", t) end
-			if D and D.Any() then D.DrawStatic() staticDrawn = staticDrawn + 1 t = P.Lap("draw:dust old", t) end
+			if staticB then staticDrawn = staticDrawn + (drawStatic(view) or 0) t = P.Lap("draw:bodies old", t) end
+			if D and D.Any() then
+                if view and view.needColor then render.UpdateScreenEffectTexture() view.needColor=false end
+                D.DrawStatic() staticDrawn = staticDrawn + 1 t = P.Lap("draw:dust old", t) end
 		else
 			P.Count("world old drawn", 0)
 		end
@@ -808,13 +934,14 @@ local function DrawLayers(rt, main)
 		else liveB = not E.HasLive or E.HasLive() end
 		local liveD = D and D.Any()
 		if liveW or liveB or liveD then
-			if not fbCopied or staticDrawn > 0 then
+			if not fbCopied or staticDrawn > 0 or (view and view.needColor) then
+            if view then view.needColor=false end
 				render.UpdateScreenEffectTexture()
 				R.copyFrame = FrameNumber()
 			end
 			if liveW then G.Surfaces.DrawOverlays() t = P.Lap("draw:world", t)
 			else P.Count("world live drawn", 0) end
-			if liveB then drawOverlays() t = P.Lap("draw:bodies", t) end
+			if liveB then drawOverlays(view) t = P.Lap("draw:bodies", t) end
 			if liveD then D.DrawLive() P.Lap("draw:dust", t) end
 		else
 			P.Count("world live drawn", 0)
@@ -833,7 +960,7 @@ R.screenDrawn = -1
 hook.Add("PostDrawOpaqueRenderables", "ghmpb_draw", function(depth, sky, sky3d)
 	if not G.ScenePass(depth, sky, sky3d) or not Enabled() then return end
 	if G.Probes and G.Probes.rendering then return end
-	if ARC9 and (ARC9.OverDraw or ARC9.RTScopeRender or ARC9.InRTScope) then return end
+	if U.IsAuxiliaryView() then return end
 	if sky then G.DiagCount("frames: skybox flag on the main view (map with a 2D skybox only)") end
 	local rt = render.GetRenderTarget()
 	local main = false
@@ -870,11 +997,10 @@ hook.Add("PostDrawTranslucentRenderables", "ghmpb_drops", function(depth, sky, s
 	end
 	if G.Particles.Count() == 0 and #G.Particles.hang == 0 and (not G.Runs or G.Runs.Count() == 0) then return end
 	if not (G.Lite and G.Lite.on) then
-		-- (2.0.0) reuse the screen copy already made by DrawLayers on this frame instead of forcing a 4th full-screen copy
-		if R.copyFrame ~= f then
-			render.UpdateScreenEffectTexture()
-			R.copyFrame = f
-		end
+		-- Other addons can repurpose the screen texture between render hooks.
+		-- Only refresh it when this translucent pass actually has droplets.
+		render.UpdateScreenEffectTexture()
+		R.copyFrame = f
 	end
 	local t = SysTime()
 	local ok, err = pcall(G.Particles.Draw)
@@ -887,27 +1013,34 @@ local warmNext = 0
 hook.Add("Think", "ghmpb_house", function()
 	local now = CurTime()
 	if R.warm ~= false and Enabled() and IsValid(LocalPlayer()) and now > 1.5 and now >= (R.warmSlotT or 0) then
-		-- Spread RT slot & cold-RT prewarm gently (1 step every 0.15 s, paused during frame dips/combat)
-		if FrameTime() <= 0.028 and (not G.Gov or (G.Gov.p or 0) <= 0.35) then
-			R.warmSlotT = now + 0.15
+		-- Spread RT slot & cold-RT prewarm gently (one slot at a time, paused during frame dips/combat)
+		if not (GHMFL and GHMFL.Model and GHMFL.Model.job) and FrameTime() <= 0.028 and (not G.Gov or (G.Gov.p or 0) <= 0.35) then
+			R.warmSlotT = now + (G.HasAnyBlood and G.HasAnyBlood() and 0.065 or 0.031)
 			local ok, made = pcall(function()
 				if not (G.Lite and G.Lite.on) then
 					if not GPU.rtMatTable then GPU.MatTable() return true end
+					if G.Entities.WarmSlot(2, 4) or G.Surfaces.WarmSlot(4) then return true end
 					if G.Probes and G.Probes.PrewarmStep and G.Probes.PrewarmStep() then return true end
 				end
-				return G.Entities.WarmSlot(2, 4) or G.Surfaces.WarmSlot(12)
+				if G.Lite and G.Lite.on then return false end
+				local budget = G.Budget.Caps().budgetMB
+				local count = math.Clamp(math.floor(.16 * budget / G.Budget.Costs().patches), 12, 28)
+				return G.Entities.WarmSlot(2, 4) or G.Surfaces.WarmSlot(count)
 			end)
 			if not ok or not made then R.warm = false end
 		end
 	elseif R.warm == false and Enabled() and now >= (R.reserveNext or 0) and not (G.Lite and G.Lite.on) then
 		-- (1.26.8) then a few free slots kept made ahead (one at a time, every 0.5 s, not on a frame that made one already)
-		R.reserveNext = now + 0.5
-		if not G.Budget.MayCreateNow or G.Budget.MayCreateNow() then
-			pcall(function() return G.Entities.KeepReserve(1, 2) or G.Surfaces.KeepReserve(4) end)
+		R.reserveNext = now + 0.12
+		if not (GHMFL and GHMFL.Model and GHMFL.Model.job) and (not G.Budget.MayCreateNow or G.Budget.MayCreateNow()) then
+			if FrameTime()<.026 then
+				local ok,made=pcall(function() return G.Entities.KeepReserve(1, 2) or G.Surfaces.KeepReserve(4) end)
+				if ok and made then R.reserveNext=now+.04 end
+			end
 		end
 	end
 	if now >= warmNext then
-		warmNext = now + 0.25
+		warmNext = now + (next(U.meshQueue) and 0.03 or 0.06)
 		if U.ProcessMeshQueue then pcall(U.ProcessMeshQueue) end
 	end
 	if now < nextHouse then return end

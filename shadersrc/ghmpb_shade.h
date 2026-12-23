@@ -156,6 +156,30 @@ float ghmpb_dryMul() { return ghmpb_dryMulAt(SC1.w); }
 // (the pair by frac, the look word by floor: two different expressions, so the compiler does not keep a shared one alive
 // from the top of the shading to the colour at its end)
 float ghmpb_pairCodeAt(float c) { return frac(c / 64.0) * 64.0; }
+#if GHMPB_ARMA
+float3 ghmpb_skySheen(float3 N,float3 Ng,float3 V,float3 E,float depth,float rough)
+{
+    float3 R = reflect(-V,N);
+    float v = saturate(dot(V,Ng));
+    float horizon = 1. - saturate(dot(R,Ng));
+    float crest = smoothstep(.002,.062,dot(N-Ng,V));
+    float3 sky = min(.78*E,1.2);
+    float haze = .004 + .14*horizon*horizon;
+    float alignment = saturate(dot(R, normalize(SC2.xyz + 1e-5)));
+    float skyBand = smoothstep(.47,.88,saturate(R.z)) * smoothstep(.10,.49,horizon);
+    haze += skyBand * (.16 + .28*alignment) * saturate(Ng.z);
+    float rim = .38*crest*(.3+.7*v);
+    return sky*((haze+rim)*smoothstep(.032,.42,depth)*saturate(1.-1.4*rough));
+}
+float3 ghmpb_wetReflectance(float f0,float rough,float nv,float liquid)
+{
+    float3 integrated=ghmpb_envBRDFApprox(f0.xxx,rough,nv);
+    float v=1.-saturate(nv);
+    float v2=v*v;
+    float clear=.025+.975*v2*v2;
+    return lerp(integrated,max(integrated,clear),liquid*(1.-rough*rough));
+}
+#endif
 float ghmpb_lookWord() { return floor(SC1.y / 64.0); }
 float ghmpb_poolLook() { float w = ghmpb_lookWord(); return (w - 32.0 * floor(w / 32.0)) * 0.1; }
 float ghmpb_frothAmt() { return floor(ghmpb_lookWord() / 32.0) * 0.1; }
@@ -186,7 +210,7 @@ float ghmpb_freshShine() { return floor(SC12.w / 256.0) * 0.25; }
 // reflections of the scene itself (screen-space reflection, the mirrored floor) at about physical strength at Shine 1
 // (75 % once the blood has gelled, 100 % fresh), scaled by the Shine setting and the drying like the rest (up to 3x); the
 // blurred probe / cubemap / light-probe reflection keeps the dim 1.26.11 level
-#define GHMPB_SHARP_GAIN 10.667
+#define GHMPB_SHARP_GAIN 4.0
 float ghmpb_sharpScale(float frW) { return min(ghmpb_reflScale() * (GHMPB_SHARP_GAIN * (0.75 + 0.25 * frW)), 3.0); }
 #endif
 float ghmpb_roughSub()  { return saturate((SC12.w - floor(SC12.w)) / 0.999); }
@@ -573,10 +597,12 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 		crack = (1.0 - smoothstep(0.02, 0.09, cc)) * crackW;
 		N = normalize(N + (Tt2 * cg.x + Bt2 * cg.y) * 2.0 * crack);
 	}
-	// blood films are never perfectly even (cell streaming, wetting, the surface below): a gentle, two-scale variation of
-	// the optical thickness (1.20.0: +-15 %, was +-30 % - thinner spots let the floor show through like a tinted liquid)
-	float nv = 0.6 * ghmpb_vnoise(f.crackPos * 0.9 + 11.0) + 0.4 * ghmpb_vnoise(f.crackPos * 3.1 + 5.0);
-	float hOpt = hL * lerp(0.85, 1.15, nv);
+	#if GHMPB_WORLD
+    float hOpt = hL;
+#else
+    float nv = 0.6 * ghmpb_vnoise(f.crackPos * 0.9 + 11.0) + 0.4 * ghmpb_vnoise(f.crackPos * 3.1 + 5.0);
+    float hOpt = hL * lerp(0.85, 1.15, nv);
+#endif
 #if GHMPB_POOL_V2
 	// (1.26.12) two-way refracted path through the film (ghmpb_pool_v2.h)
 	hOpt *= ghmpb_pathF(saturate(dot(N, normalize(gEye - P))));
@@ -589,9 +615,6 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	float wv = max(ghmpb_poolLookAt(max(SC1.y, -hL)), 0.1);
 	float wet = smoothstep(0.003, 0.03, hL * wv);
 	float w3s = max(SC3.w, -wet);
-	// running blood: two-phase advected ripples along the flow - stretched along it into streaks (the fine lines a running
-	// film shows), the normal tilted across them. Only where it really runs: a standing pool is a still mirror (1.20.0: the
-	// slow swell 1.18 laid over every fresh pool made it wobble like jelly - gone)
 	float flowVar = 0.0;
 	[branch] if (f.flowSpeed > 0.05 && wet > 0.0 && cf < 0.9 && ghmpb_frostAt(w3s) < 0.9)
 	{
@@ -603,28 +626,17 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 #define GHMPB_FLOWV 3
 #endif
 #if GHMPB_WORLD && GHMPB_FLOWV >= 2
-		// (1.26.10) the flowing surface the way fluid simulations draw it (GHM: "the bloodpooling fluid needs flowing normal
-		// mapping like how fluid sims do it"): a fine ripple normal map - value-noise gradients in cells of 5 mm, drawn out a
-		// little along the flow the faster it runs - carried along with the blood at its real speed and direction. Two copies
-		// half a period apart, each started afresh while the other one is at full weight (the flow-map technique): the ripples
-		// travel with the liquid and never smear out. Stronger the faster and the shallower the blood runs, gone once it gels,
-		// faded out with distance (where 5 mm cells would only sparkle). Replaces 1.26.9d's streaks and cross ripples; the
-		// relief of the simulated height is kept only at the edges now (ghmpb_surface_main.h)
 		float sp = min(f.flowSpeed, 25.0);
 		float st = 1.0 + 0.12 * min(sp, 10.0);
-		// (cells of 0.5 cm: flowPos is 3 per 40 u patch, 1 = 25.4 cm)
-		float2 p = float2(dot(f.flowPos, fu) / st, dot(f.flowPos, float2(-fu.y, fu.x))) * 50.8;
-		float adv = sp * (2.0 * period) / st;
-		float2 g0 = ghmpb_vnoise_grad(p - float2(adv * ph0, 0.0));
-		float2 g1 = ghmpb_vnoise_grad(p + float2(17.3, 5.1) - float2(adv * ph1, 0.0));
-		float am = saturate(sqrt(f.flowSpeed / (1.0 + 2.0 * hL))) * wet * (1.0 - cf) * saturate((260.0 - length(gEye - P)) / 140.0);
+		float2 p = float2(dot(f.flowPos, fu) / st, dot(f.flowPos, float2(-fu.y, fu.x))) * float2(9.0,6.0);
+        float adv = sp * (0.32 * period) / st;
+        float2 g0 = sin(p - float2(adv*ph0,0.0));
+        float2 g1 = sin(p - float2(adv*ph1,0.0));
+        float am = saturate(sqrt(f.flowSpeed / (1.0 + 2.0 * hL))) * wet * (1.0 - cf) * saturate((260.0 - length(gEye - P)) / 140.0);
 		float2 rg = lerp(g0, g1, wgt) * am;
 		float3 Fw = normalize(f.flowW - Ng * dot(f.flowW, Ng) + 1e-5);
-		N = normalize(N - (Fw * (rg.x * (0.14 / st)) + cross(Ng, Fw) * (rg.y * 0.14)));
-		// (the ripples' slope variation widens the highlight - specular anti-aliasing: without it the sun's glint on them broke
-		// up into single white pixels. 1.26.10b: from the ripples' strength, the same all over the rippled blood - worked out
-		// from the slope at each pixel it was nil on every crest and trough, and those pixels still glittered white)
-		flowVar = am * am * 0.03;
+		N = normalize(N - (Fw * (rg.x * (0.009 / st)) + cross(Ng, Fw) * (rg.y * 0.006)));
+		flowVar = am * am * 0.005;
 #else
 		float2 p = float2(dot(f.flowPos, fu), dot(f.flowPos, float2(-fu.y, fu.x))) * float2(18.0, 84.0);
 		float adv = min(f.flowSpeed, 30.0) * (0.004 * 18.0 * period);
@@ -640,19 +652,6 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 		N = normalize(N - (Fw * rg.x * 0.012 + cross(Ng, Fw) * rg.y * 0.05));
 #endif
 	}
-#if GHMPB_ARMA && GHMPB_WORLD
-	// (Arma pools) fresh liquid is not a flat sheet: low swells and dimples over its surface (it was poured, it is still
-	// settling), a few times its own depth across, that catch the light as broken highlights (the Arma hook: 0.45 x the depth
-	// high, cells of 4.4 and 1.9 cm). Gone as it gels, faded out with distance before they are under a few pixels.
-	// World-anchored (crackPos: 1 = ~1.7 cm); the slope of a swell is its height over its cell: 0.45 h / 44 mm, 0.225 h / 19 mm
-	{
-		float dE = length(gEye - P);
-		float uw = wet * (1.0 - cf) * hL;
-		float2 ug = ghmpb_vnoise_grad(f.crackPos * 0.39 + 5.3) * (0.0102 * saturate((480.0 - dE) / 200.0))
-		          + ghmpb_vnoise_grad(f.crackPos * 0.9 + 1.7) * (0.0118 * saturate((200.0 - dE) / 100.0));
-		N = normalize(N - (Tt2 * ug.x + Bt2 * ug.y) * min(uw, 3.0));
-	}
-#endif
 	// froth on the blood (world floors, 1.19.0) / of boiling and fizzing blood (models, 1.17.0)
 	float foam = 0.0;
 	float fresh = wet * (1.0 - cf) * smoothstep(0.08, 0.6, hL) * (1.0 - ghmpb_frostAt(w3s));
@@ -709,6 +708,7 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	// clot skin: fine wrinkles on gelled blood
 	// (only once the blood has really gelled, and a few texels across: finer detail only aliases into glitter)
 	float gel = smoothstep(0.6, 0.95, cf);
+	#if !GHMPB_WORLD
 	[branch] if (gel > 0.0 && hL > 0.04)
 	{
 		float2 wg = ghmpb_vnoise_grad(f.crackPos * 1.3) + 0.5 * ghmpb_vnoise_grad(f.crackPos * 2.9 + 7.0);
@@ -721,6 +721,7 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 		N = normalize(N - (Tt2 * (wg.x * wa + lg.x * 0.05 * lw) + Bt2 * (wg.y * wa + lg.y * 0.05 * lw)));
 	}
 
+#endif
 	// ---------------- what the shape of the film does to the diffuse light
 	// 1.20.0: wet blood is a liquid - its colour comes from the light scattered inside it, not from a lit solid surface, so
 	// beads and pool rims are no longer shaded like solid domes by the light probe (that read as jelly); their shape shows
@@ -776,7 +777,7 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	// roughness: the free surface of a liquid has no micro roughness of its own - a pool levels whatever is under it into a
 	// mirror; a thin film still follows the micro relief of skin, stone or cloth. Gelled blood keeps a glossy, faintly
 	// satin skin (clotted blood still looks wet). A dried crust: satin-glossy on non-porous (0.18..0.28), matte on porous (0.82..0.94)!
-	float rLiquid = lerp(0.32, 0.035, saturate(wv));
+	float rLiquid = lerp(0.35, 0.142, saturate(wv));
 #if GHMPB_WORLD
 	float rough = lerp(max(roughSub, 0.12), rLiquid, smoothstep(0.02, 0.2, hL * wv));
 #else
@@ -795,7 +796,7 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	// specular anti-aliasing: widen the lobe by the normal variation inside the pixel, so ripples and bead
 	// rims shimmer less and distant pools do not sparkle
 	float a2 = rough * rough * rough * rough + min(4.0 * q.nvar + flowVar, 0.18);
-	rough = max(sqrt(sqrt(a2)), 0.02);
+	rough = max(sqrt(sqrt(a2)), 0.135);
 	// The real lights, one after the other in a loop (written out, the compiler worked them out at once and the shader ran
 	// out of temp registers):
 	//   0 the sun
@@ -819,7 +820,7 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 			float3 Nw = normalize(Nb - f.slope / max(slopeW, 1e-5) * (1.43 * saturate(slopeW * 10.0)));
 			float3 Lw;
 			float3 fw = ghmpb_flashlight(P, Nw, V, 0.12, Lw);
-			spec += rimW * min(ghmpb_specGGX(Nw, V, Lw, fw, F0s.xxx, 0.12), 1.5) / max(specW, 0.05);
+			spec += rimW * min(ghmpb_specGGX(Nw, V, Lw, fw, F0s.xxx, 0.206), 1.5) / max(specW, 0.05);
 		}
 	}
 #else
@@ -868,8 +869,8 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 		float3 Nr = normalize(Nb - f.slope / max(slopeL, 1e-5) * (1.43 * saturate(slopeL * 10.0)));
 		float3 Lr;
 		float3 fr = ghmpb_flashlight(P, Nr, V, 0.12, Lr);
-		float3 rimS = min(ghmpb_specGGX(Nr, V, Lr, fr, F0s.xxx, 0.12), 1.5);
-		rimS += min(ghmpb_specGGX(Nr, V, normalize(SC11.xyz), SC12.rgb * (SC11.w * k), F0s.xxx, 0.12), 1.5);
+		float3 rimS = min(ghmpb_specGGX(Nr, V, Lr, fr, F0s.xxx, 0.206), 1.5);
+		rimS += min(ghmpb_specGGX(Nr, V, normalize(SC11.xyz), SC12.rgb * (SC11.w * k), F0s.xxx, 0.206), 1.5);
 		[loop] for (int lr = 0; lr < 4; lr++)
 		{
 			float4 rb = ghmpb_pt(385.0, 1.0 + lr);
@@ -883,10 +884,10 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 				float rwin = saturate(1.0 - rdist / max(floor(rb.z * 255.0 + 0.5) * 64.0, 1.0));
 				float rspot = rtype > 1.5 ? smoothstep(rd4.w, rd4.w + (1.0 - rd4.w) * 0.3 + 1e-3, dot(-Rl, normalize(rd4.xyz * 2.0 - 1.0))) : 1.0;
 				float3 rrad = rc.rgb * (exp2(rc.w * 24.0 - 4.0) / max(rdist * rdist, 16.0) * rwin * rwin * rspot * (rtype > 2.5 ? 1.0 : k));
-				rimS += min(ghmpb_specGGX(Nr, V, Rl, rrad, F0s.xxx, 0.12), 1.5);
+				rimS += min(ghmpb_specGGX(Nr, V, Rl, rrad, F0s.xxx, 0.206), 1.5);
 			}
 		}
-		spec += rimS * rimG;
+		spec += rimS * rimG * .42;
 	}
 #endif
 	// (2.1.0) White leak blob fix: NEVER amplify Fresnel / env reflections by 8x on flowing/leaking pixels (mvS removed!)
@@ -897,24 +898,24 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	rS = min(max(rS, ghmpb_sharpScale(frW)), 2.5);     // (1.26.12) highlights near physical strength, capped cleanly
 #endif
 	spec *= specW * rS;
-	// Environment reflection weight strictly capped <= 1.0 (physical F0 = 0.027..0.042)
-	rS = min(ghmpb_reflScale() * (1.0 + 0.30 * ghmpb_freshShine() * frW), 1.0);
+	// Let the existing freshness weighting reach brighter environment values.
+	rS = min(ghmpb_reflScale() * (1.0 + 0.30 * ghmpb_freshShine() * frW), 1.50);
 	// ice crystals poking through thin blood glint in the sun / key light (snow, ice): a few cells, each its own facet
 	float spark = ghmpb_mat(1.0, 0.3).y;
 	[branch] if (max(spark, ghmpb_frostAt(w3s)) > 0.0)
 	{
 		float2 gc = floor(f.crackPos * 2.5);
 		float gh = ghmpb_hash12(gc);
-		float cell = step(0.93, gh) * max(spark * saturate(1.0 - hL / 0.15), ghmpb_frostAt(w3s) * 0.8);
+		float cell = smoothstep(0.86, 1.0, gh) * max(spark * saturate(1.0 - hL / 0.15), ghmpb_frostAt(w3s) * 0.8);
 		float3 Nj = normalize(N + (float3(ghmpb_hash12(gc + 3.7), ghmpb_hash12(gc + 8.1), 0.5) - 0.5) * 0.9);
 		// (the brighter of the sun and the key light: one glint per facet)
 		bool sun = ghmpb_luma(SC12.rgb * SC11.w) > ghmpb_luma(SC3.rgb) * 0.5;
 		// (a tight Blinn-Phong lobe: the facet's glint is capped anyway)
 		float3 Ls = normalize(sun ? SC11.xyz : SC2.xyz);
-		float gs = pow(saturate(dot(Nj, normalize(Ls + V))), sun ? 2400.0 : 900.0) * saturate(dot(Nj, Ls)) * 40.0;
+		float gs = pow(saturate(dot(Nj, normalize(Ls + V))), sun ? 220.0 : 115.0) * saturate(dot(Nj, Ls)) * 1.8;
 		spec += min((sun ? SC12.rgb * SC11.w : SC3.rgb * 0.5) * (gs * k * cell), 2.0);
 	}
-	spec = min(spec, 2.0);
+	spec = spec / (1.0 + 4.0 * max(spec.r,max(spec.g,spec.b)));
 
 	// ---------------- reflection: the blood group's reflection probe (1.25.0: a cube map rendered from the middle of the
 	// group, refreshed while the game runs - it holds what really stands round the blood, lamps lit or not, bodies, the
@@ -928,7 +929,20 @@ GHMPB_Spec ghmpb_filmSpec(float3 E, float envOcc, float3 Ng, float3 P, GHMPB_Fil
 	envC = max(envC, ghmpb_shIrradiance(R, SC15, SC16, SC17) * k * GHMPB_INV_PI);
 	// reflections that would come from below the surface are occluded by it (horizon occlusion)
 	float ho = saturate(1.0 + 1.1 * dot(R, Ng));
-	o.Fr = ghmpb_envBRDFApprox(F0s.xxx, rough, NoV) * specW * ho * ho * rS;
+	#if GHMPB_STATIC && GHMPB_ARMA
+    float redFilm=1.-step(.5,ghmpb_pairCodeAt(max(SC1.y,-spec.r)));
+    float coatW=redFilm*frW*smoothstep(.008,.102,hL);
+    o.Fr = ghmpb_wetReflectance(F0s,rough,NoV,coatW)*specW*ho*ho*rS;
+    o.Fr *= 1.-.62*redFilm*wet*cf;
+    spec += ghmpb_skySheen(N,Ng,V,E,hL,rough)*(coatW*rS/(1.+22.*q.nvar));
+    envC = max(envC, min(E,1.)*(coatW*(.18+.28*saturate(dot(R,Ng)))));
+    envC += coatW * min(SC3.rgb,1.)*pow(saturate(dot(R,normalize(SC2.xyz+1e-5))),12.);
+#else
+    o.Fr = ghmpb_envBRDFApprox(F0s.xxx, rough, NoV) * specW * ho * ho * rS;
+#if GHMPB_WORLD && GHMPB_ARMA
+    spec += ghmpb_skySheen(N,Ng,V,E,hL,rough)*(frW*rS/(1.+22.*q.nvar));
+#endif
+#endif
 	o.col = spec + envC * o.Fr;
 	o.env = envC;
 	o.N = N;

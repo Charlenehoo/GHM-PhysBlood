@@ -1,16 +1,5 @@
--- GHM PhysBlood (1.26.6): is the shader pack of this version installed?
--- (1.26.11) The shaders ship inside the Workshop addon (Garry's Mod allows shaders/fxc/*.vcs in addons). Loose copies in
--- garrysmod/shaders/fxc from an older shader pack override them, so the check still runs; the shader pack on GitHub
--- updates such copies and carries the optional native module. A few seconds into a game the files of this version's pack
--- (sh_shaderver.lua: GHMPB.ShaderPack, written by tools/make_shader_manifest.py for every shader build) are checked:
---   missing    no shader files: the Lite renderer runs
---   incomplete some files missing (the DX11 _50 files only count when the game runs DirectX 11)
---   outdated   files from an older pack under the same prefix: they still work, but this version's shader changes are not
---              there
---   ok
--- Shader sets of earlier versions (other ghmpb prefixes) are listed as well: unused, the installer can move them away.
--- Not ok: a window offers the download - again at every start until the player installs it or turns the reminder off for
--- this pack version (a newer version asks again). ghmpb_shader_check runs the check and shows the window on demand.
+-- Check the shaders bundled with the Workshop build. Older manual installs may override them.
+-- Run ghmpb_shader_check for details.
 local G = GHMPB
 G.ShaderCheck = G.ShaderCheck or {}
 local SC = G.ShaderCheck
@@ -22,7 +11,7 @@ local function Size(rel)
 	return (s and s >= 0) and s or nil
 end
 
-function SC.Run()
+function SC.Run(yieldCheck)
 	local pack, pre = G.ShaderPack, G.ShaderPrefix or ""
 	local r = { state = "ok", missing = {}, outdated = {}, old = {}, total = 0, present = 0,
 		version = pack and pack.version or "?", prefix = pre }
@@ -30,6 +19,7 @@ function SC.Run()
 	local dx11 = G.GPU and G.GPU.isDX11
 	local need, have, missingNeeded = 0, 0, 0
 	for name, size in SortedPairs(pack.files) do
+		if yieldCheck then yieldCheck() end
 		r.total = r.total + 1
 		local needed = (string.sub(name, -2) == "30") or dx11
 		if needed then need = need + 1 end
@@ -48,8 +38,9 @@ function SC.Run()
 	elseif #r.outdated > 0 then r.state = "outdated" end
 	r.need, r.have = need, have
 	-- shader sets of earlier versions (unused by this one)
+	if yieldCheck then yieldCheck() end
 	local seen = {}
-	for _, f in ipairs(file.Find("shaders/fxc/ghmpb*.vcs", "GAME") or {}) do
+	for _, f in ipairs(file.Find("shaders/fxc/ghmpb*surface_ps30.vcs", "GAME") or {}) do
 		local p = string.match(string.lower(f), "^(ghmpb[%w]-_)surface_ps30%.vcs$")
 		if p and p ~= string.lower(pre) and not seen[p] then seen[p] = true r.old[#r.old + 1] = p end
 	end
@@ -78,32 +69,18 @@ local function Dismiss(r)
 end
 
 function SC.Text(r)
-	local pack = G.ShaderPack or {}
-	local t
-	if r.state == "missing" then
-		t = "The GHM PhysBlood shader files did not load, so the mod runs in its Lite renderer (no flowing liquid, no wet, "
-			.. "glossy film). They come with the Workshop addon: if Garry's Mod did not mount them, re-subscribe, or install the "
-			.. r.version .. " shader pack for the full look."
-	elseif r.state == "incomplete" then
-		t = "Some GHM PhysBlood shader files are missing (" .. (r.need - r.have) .. " of " .. r.need .. "). "
-			.. "Run the installer of the " .. r.version .. " shader pack again."
-	elseif r.state == "outdated" then
-		t = "Your GHM PhysBlood shaders come from an older version: " .. #r.outdated .. " file(s) differ from the " .. r.version
-			.. " pack (" .. table.concat(r.outdated, ", ", 1, math.min(#r.outdated, 6)) .. (#r.outdated > 6 and ", ..." or "") .. "). "
-			.. "They still work, but this version's shader changes are missing" .. ((pack.notes and pack.notes ~= "") and (": " .. pack.notes) or "") .. ". "
-			.. "Older copies in garrysmod\\shaders\\fxc override the ones in the Workshop addon: install the " .. r.version
-			.. " shader pack (its installer updates them in place) or run the uninstaller of your old pack."
-	else
-		t = "The GHM PhysBlood shaders of this version (" .. r.version .. ") are installed."
-	end
-	if #r.old > 0 then
-		t = t .. "\n\nShader sets of earlier versions are installed too (" .. table.concat(r.old, ", ") .. "): this version does not "
-			.. "use them. The installer can move them out of the way."
-	end
-	return t .. "\n\nDownload (GitHub releases): " .. (pack.url or "?") .. "\nExtract the whole zip, then double-click Install_GHM_PhysBlood_Shaders.bat "
-		.. "(close Garry's Mod first) or copy its garrysmod folder over your GarrysMod folder by hand. The installer is a plain batch "
-		.. "file you can read in Notepad: it finds Garry's Mod, asks before it copies anything and deletes nothing."
-		.. (pack.source and ("\nSource code of the mod, the shaders and the native module: " .. pack.source) or "")
+    local text = "GHM PhysBlood " .. r.version .. "\n" .. SC.Summary(r)
+    if r.state ~= "ok" then
+        text = text .. "\n\nThis update includes its shaders. Close GMod and let Steam finish the Workshop download. If files are missing, resubscribe to the addon and restart GMod."
+        if #r.outdated > 0 then
+            text = text .. "\n\nCheck for older files with the " .. r.prefix .. " prefix in garrysmod/shaders/fxc. Back up those loose files outside the game folder to let the Workshop copies load."
+        end
+        text = text .. "\n\nThe optional performance DLLs do not supply these shaders."
+    end
+    if #r.old > 0 then
+        text = text .. "\n\nOther shader sets are unused (" .. table.concat(r.old, ", ") .. ")."
+    end
+    return text
 end
 
 function SC.Popup(r)
@@ -137,15 +114,7 @@ function SC.Popup(r)
 		b.DoClick = fn
 		return b
 	end
-	if r.state ~= "ok" then
-		Btn("Download shader pack", function() gui.OpenURL(pack.url) end)
-		Btn("Copy link", function()
-			SetClipboardText(pack.url or "")
-			chat.AddText(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Shader pack link copied.")
-		end)
-	end
 	if pack.page then Btn("Workshop page", function() gui.OpenURL(pack.page) end) end
-	if pack.source then Btn("Source code", function() gui.OpenURL(pack.source) end) end
 	if r.state ~= "ok" then
 		Btn("Don't remind me for " .. r.version, function() Dismiss(r) fr:Close() end, true)
 		Btn("Later", function() fr:Close() end, true)
@@ -170,15 +139,28 @@ end, nil, "GHM PhysBlood: check the installed shader files against this version'
 
 hook.Add("InitPostEntity", "ghmpb_shadercheck", function()
 	timer.Simple(8, function()
-		local ok, r = pcall(SC.Run)
-		if not ok or not r then return end
-		SC.Report(r)
-		if r.state == "ok" or r.state == "unknown" then return end
-		if not G.cv.enable:GetBool() then return end
-		-- a player who picked the Lite renderer on purpose is not asked to install the shaders
-		if r.state == "missing" and G.cv.rendermode and G.cv.rendermode:GetInt() == 2 then return end
-		if Dismissed(r) then return end
-		chat.AddText(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Shader files: " .. SC.Summary(r) .. " - ghmpb_shader_check for details.")
-		SC.Popup(r)
+        if G.Lite and G.Lite.remix then return end
+		local deadline
+		local check=coroutine.create(function()
+			return SC.Run(function()
+				if SysTime()>=deadline then coroutine.yield() end
+			end)
+		end)
+		local function step()
+			deadline=SysTime()+.00065
+			local ok,r=coroutine.resume(check)
+			if not ok then return end
+			if coroutine.status(check)~="dead" then timer.Simple(.001,step) return end
+			if not r then return end
+			SC.Report(r)
+			if r.state == "ok" or r.state == "unknown" then return end
+			if not G.cv.enable:GetBool() then return end
+			-- a player who picked the Lite renderer on purpose is not asked to install the shaders
+			if r.state == "missing" and G.cv.rendermode and G.cv.rendermode:GetInt() == 2 then return end
+			if (G.Lite and G.Lite.remix) or Dismissed(r) then return end
+			chat.AddText(Color(255, 180, 80), "[GHM PhysBlood] ", color_white, "Shader files: " .. SC.Summary(r) .. " - ghmpb_shader_check for details.")
+			SC.Popup(r)
+		end
+		step()
 	end)
 end)

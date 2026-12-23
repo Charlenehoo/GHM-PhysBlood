@@ -104,6 +104,7 @@ local function BreakAge(sp, k)
 	return math.Clamp(0.05 + 9 / math.max(sp, 20) * (0.6 + 0.4 * k), 0.07, 0.24)
 end
 
+local traceStart,traceEnd=Vector(),Vector()
 function St.Update(dt)
 	if dt <= 0 then return end
 	local t = now()
@@ -140,8 +141,10 @@ function St.Update(dt)
 			local nx = pts[2]
 			tr.mask = MASK_SOLID
 			tr.filter = s.ent
-			tr.start = Vector(nx.x, nx.y, nx.z)
-			tr.endpos = Vector(f.x, f.y, f.z)
+			traceStart:SetUnpacked(nx.x,nx.y,nx.z)
+			tr.start=traceStart
+			traceEnd:SetUnpacked(f.x,f.y,f.z)
+			tr.endpos=traceEnd
 			local r = util.TraceLine(tr)
 			if r and r.Hit and not r.StartSolid then
 				if not r.HitSky and G.Surfaces and G.Surfaces.Impact then
@@ -232,10 +235,13 @@ local function Rings(s, base, t, eye)
 		-- radius: thins and ripples (varicose waves grow along the jet) towards where it breaks up
 		local age = t - p.t
 		local f = math.Clamp(age / BreakAge(p.sp, k), 0, 1)
-		local ripple = 1 + 0.32 * f * math.sin(s.phase + age * 95 + i * 1.7)
-		local r = base * k * (1 - 0.45 * f) * ripple
+		local speed=math.sqrt(p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
+		local drawdown=math.sqrt(math.Clamp((p.sp+24)/(speed+24),.32,1.10))
+		local ripple=1+.18*f*math.sin(s.phase+age*95)
+		local r=base*math.min(k,1.22)*drawdown*(1-.64*f)*ripple
+		if i==n and p.loose then r=r*.34 end
 		local endOfPiece = (i == 1) or p.first
-		if endOfPiece then r = r * 0.55 end      -- the loose front and a fresh start are rounded off
+		if endOfPiece then r = r * 0.26 end      -- the loose front and a fresh start are rounded off
 		local R = NewRing()
 		R.x, R.y, R.z, R.ux, R.uy, R.uz, R.wx, R.wy, R.wz, R.tx, R.ty, R.tz, R.r, R.v = p.x, p.y, p.z, ux, uy, uz, wx, wy, wz, tx, ty, tz, r, age * 6
 		rings[#rings + 1] = R
@@ -274,13 +280,15 @@ local function RingDirs(R, half, eye)
 	return HALF_C, HALF_S, 2
 end
 
+local headPos=Vector()
+local function closer(a,b) return a.d2 < b.d2 end
 function St.Draw()
 	if not St.On() or next(St.list) == nil then return end
 	local V = G.VAT
 	local eye = EyePos()
 	local t = now()
 	local size = (G.VAT.cvSize and G.VAT.cvSize:GetFloat()) or 1
-	local base = 0.2 * size
+	local base = 0.086 * size
 	-- (1.26.8, second pass) steeper with less detail: 700 faces on Ultra, 60 in a big fight (175 before; ghmpb_prof: the
 	-- streams' drawing 0.55-1.2 ms a frame with a few bodies bleeding, about 11 engine calls a vertex)
 	local det = Detail()
@@ -294,13 +302,14 @@ function St.Draw()
 		if h and #s.pts >= 2 then
 			local dx, dy, dz = h.x - eye.x, h.y - eye.y, h.z - eye.z
 			local d2 = dx * dx + dy * dy + dz * dz
-			if d2 < DRAW_DIST * DRAW_DIST and (d2 < 120 * 120 or not InV or InV(Vector(h.x, h.y, h.z), 60)) then
+			headPos:SetUnpacked(h.x,h.y,h.z)
+			if d2 < DRAW_DIST * DRAW_DIST and (d2 < 120 * 120 or not InV or InV(headPos, 60)) then
 				order[#order + 1] = { s = s, d2 = d2 }
 			end
 		end
 	end
 	if #order == 0 then return end
-	table.sort(order, function(a, b) return a.d2 < b.d2 end)
+	table.sort(order, closer)
 	local byType, quads = {}, 0
 	for _, o in ipairs(order) do
 		if quads >= budget then break end

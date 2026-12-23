@@ -29,20 +29,21 @@ function L.MapUnlit()
 end
 hook.Add("InitPostEntity", "ghmpb_unlit", function() unlit = nil end)
 
+local s = {}
+local function sh(ch)
+	local px, nx = s[1][ch], s[2][ch]
+	local py, ny = s[3][ch], s[4][ch]
+	local pz, nz = s[5][ch], s[6][ch]
+	local c0 = (px + nx + py + ny + pz + nz) / 6
+	return { c0, (px - nx) * 0.5, (py - ny) * 0.5, (pz - nz) * 0.5 }
+end
 local function probe(pos)
-	local s = {}
+
 	for i = 1, 6 do s[i] = render.ComputeLighting(pos, AX[i]) end
 	if L.MapUnlit() then
 		local m = 0
 		for i = 1, 6 do m = math.max(m, s[i].x, s[i].y, s[i].z) end
 		if m < 0.02 then for i = 1, 6 do s[i] = Vector(1, 1, 1) end end
-	end
-	local function sh(ch)
-		local px, nx = s[1][ch], s[2][ch]
-		local py, ny = s[3][ch], s[4][ch]
-		local pz, nz = s[5][ch], s[6][ch]
-		local c0 = (px + nx + py + ny + pz + nz) / 6
-		return { c0, (px - nx) * 0.5, (py - ny) * 0.5, (pz - nz) * 0.5 }
 	end
 	local r, g, b = sh("x"), sh("y"), sh("z")
 	local lx = r[2] * 0.2126 + g[2] * 0.7152 + b[2] * 0.0722
@@ -54,7 +55,8 @@ local function probe(pos)
 	local col = Vector(math.max(0, r[2] * dir.x + r[3] * dir.y + r[4] * dir.z),
 		math.max(0, g[2] * dir.x + g[3] * dir.y + g[4] * dir.z),
 		math.max(0, b[2] * dir.x + b[3] * dir.y + b[4] * dir.z))
-	return { r = r, g = g, b = b, dir = dir, col = col * 2.0, amb = Vector(r[1], g[1], b[1]) }
+	col:Mul(2)
+	return { r = r, g = g, b = b, dir = dir, col = col, amb = Vector(r[1], g[1], b[1]) }
 end
 
 local sunInfo, sunNext = nil, 0
@@ -75,6 +77,7 @@ local function GridKey(pos)
 end
 L.stats = { probes = 0, shared = 0, stale = 0 }
 
+local sunlight = {start=Vector(),endpos=Vector(),mask=MASK_OPAQUE,output={}}
 function L.Get(key, pos, maxAge)
 	local c = cache[key]
 	local now = RealTime()
@@ -97,14 +100,20 @@ function L.Get(key, pos, maxAge)
 	c = probe(pos)
 	c.t, c.pos = now, pos
 	local sun = Sun()
-	c.sunDir, c.sunVis, c.sunCol = Vector(0, 0, 1), 0, Vector(0, 0, 0)
+	c.sunVis = 0
 	if sun and sun.direction then
 		c.sunDir = sun.direction
-		local tr = util.TraceLine({ start = pos + sun.direction * 4, endpos = pos + sun.direction * 16000, mask = MASK_OPAQUE })
+		local a0,a1=sunlight.start,sunlight.endpos
+		a0:Set(sun.direction) a0:Mul(4) a0:Add(pos)
+		a1:Set(sun.direction) a1:Mul(16000) a1:Add(pos)
+		local tr=util.TraceLine(sunlight)
 		local vis = (tr.HitSky and 1 or 0) * (1 - (sun.obstruction or 0))
 		c.sunVis = vis
 		local a = math.max(0.05, c.amb.x * 0.2126 + c.amb.y * 0.7152 + c.amb.z * 0.0722)
-		c.sunCol = Vector(1.0, 0.94, 0.84) * math.Clamp(a * 3.0, 0.3, 4.0)
+		c.sunCol = Vector(1.0, 0.94, 0.84)
+		c.sunCol:Mul(math.Clamp(a * 3.0, 0.3, 4.0))
+	else
+		c.sunDir, c.sunCol = Vector(0,0,1), Vector()
 	end
 	cache[key] = c
 	if not grid[gk] then
@@ -204,6 +213,9 @@ function L.FreshShineQ()
 	return math.floor((fw - 1) * 2 * 4 + 0.5)
 end
 function L.Apply(mat, info, rough, c2w, layerWord, elemWord, reflMul, gloss)
+	return L.ApplyPair(mat,info,rough,c2w,layerWord,elemWord,reflMul,gloss)
+end
+function L.ApplyPair(mat, info, rough, c2w, layerWord, elemWord, reflMul, gloss, coat)
 	local GPU = G.GPU
 	local envWord = math.floor(math.Clamp(G.cv.reflect:GetFloat() * (reflMul or 1) * (G.ShaderComp and G.ShaderComp().refl or 1), 0, 3) * 64 + 0.5) + math.Clamp(rough or 0.35, 0, 1) * 0.999
 	-- (1.26.10) fresh blood's extra shine (the shaders: 256 x 4 x it on top, until the blood gels), from "Fresh blood
@@ -211,32 +223,46 @@ function L.Apply(mat, info, rough, c2w, layerWord, elemWord, reflMul, gloss)
 	if G.NewShaders and G.NewShaders() then envWord = envWord + 256 * L.FreshShineQ() end
 	-- (1.26.12) Glossy blood (G.Glossy, world surface shaders of the 1.26.12 pack only)
 	if gloss then envWord = envWord + 8192 end
-	GPU.SetC(mat, 2, info.dir.x, info.dir.y, info.dir.z, c2w or 0)
+	local lx,ly,lz=info.dir:Unpack()
+	local cr,cg,cb=info.col:Unpack()
+	GPU.SetC(mat, 2, lx,ly,lz, c2w or 0)
 	local fpos, fdir, fcos, frange = L.Flashlight()
-	GPU.SetC(mat, 3, info.col.x, info.col.y, info.col.z, (fpos and 1 or 0) + 2 * (elemWord or 0))
+	GPU.SetC(mat, 3, cr,cg,cb, (fpos and 1 or 0) + 2 * (elemWord or 0))
 	local fx, fy, fz, dx, dy, dz = 0, 0, 0, 0, 0, -1
 	if fpos then fx, fy, fz, dx, dy, dz = fpos.x, fpos.y, fpos.z, fdir.x, fdir.y, fdir.z end
 	local sd, sc, sv = info.sunDir, info.sunCol, info.sunVis or 0
+	local sx,sy,sz
 	-- (2.0.1) Indoor / shadowed key-light dielectric highlight: when sky sun is occluded, feed Source's
 	-- dominant light-probe direction (info.dir / info.col) at a gentle capped level into SC11/SC12 so wet blood
 	-- pools and body films catch crisp wet highlights indoors with zero extra shader temp registers
 	if sv < 0.05 and info.dir and info.col then
-		local c = info.col
-		local lm = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722
+		local lm = cr * 0.2126 + cg * 0.7152 + cb * 0.0722
 		if lm > 1e-4 then
 			local scale = math.min(0.42, 0.75 / lm)
 			sd = info.dir
-			sc = Vector(c.x * scale, c.y * scale, c.z * scale)
+			sx,sy,sz = cr * scale, cg * scale, cb * scale
 			sv = 1.0
 		end
 	end
-	GPU.SetRowsN(mat, "$viewprojmat", sd.x, sd.y, sd.z, sv, sc.x, sc.y, sc.z, envWord,
+	local ux,uy,uz=sd:Unpack()
+	if not sx then sx,sy,sz=sc:Unpack() end
+	GPU.SetRowsN(mat, "$viewprojmat", ux,uy,uz, sv, sx,sy,sz, envWord,
 		fx, fy, fz, layerWord or 0.999, dx, dy, dz, math.floor(frange or 900) + (fcos or 0.9) * 0.999)
+	if coat then
+		GPU.SetC(coat, 2, lx,ly,lz, c2w or 0)
+		GPU.SetC(coat, 3, cr,cg,cb, (fpos and 1 or 0) + 2 * (elemWord or 0))
+		GPU.SetRowsN(coat, "$viewprojmat", ux,uy,uz, sv, sx,sy,sz, envWord,
+			fx, fy, fz, layerWord or 0.999, dx, dy, dz, math.floor(frange or 900) + (fcos or 0.9) * 0.999)
+	end
 end
 
 function L.ApplySH4(mat, info, w1, w2, w3, w4)
+	return L.ApplySH4Pair(mat,info,w1,w2,w3,w4)
+end
+function L.ApplySH4Pair(mat, info, w1, w2, w3, w4, coat)
 	local r, g, b = info.r, info.g, info.b
 	G.GPU.SetRowsN(mat, "$invviewprojmat", r[1], r[2], r[3], r[4], g[1], g[2], g[3], g[4], b[1], b[2], b[3], b[4], w1, w2, w3, w4)
+	if coat then G.GPU.SetRowsN(coat, "$invviewprojmat", r[1],r[2],r[3],r[4],g[1],g[2],g[3],g[4],b[1],b[2],b[3],b[4],w1,w2,w3,w4) end
 end
 function L.ApplySH(mat, info, row3)
 	L.ApplySH4(mat, info, row3[1] or 0, row3[2] or 0, row3[3] or 0, row3[4] or 0)

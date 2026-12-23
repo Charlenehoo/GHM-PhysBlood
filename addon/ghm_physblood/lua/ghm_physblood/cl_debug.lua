@@ -351,3 +351,21 @@ hook.Add("HUDPaint", "ghmpb_debug_hits", function()
 		if sp.visible then draw.SimpleText(h.name, "DebugFixedSmall", sp.x + 6, sp.y - 6, Color(120, 255, 120)) end
 	end
 end)
+
+concommand.Add("ghmpb_player_check", function()
+	local p = LocalPlayer()
+	if not IsValid(p) then return end
+	local function describe(label, ent)
+		local t = G.BloodTypeOf(ent)
+		local b = G.Wounds and G.Wounds.bodies[ent]
+		print(string.format("[GHMPB] %s model=%s code=%d type=%s wound=%s", label, ent:GetModel() or "?",
+			ent:GetNW2Int("ghmpb_blood", -2), G.BloodTypeNames[t] or "off", b and G.BloodTypeNames[b.btype] or "none"))
+	end
+	local s = G.ShaderCheck.Run()
+	print(string.format("[GHMPB] %s players=%s renderer=%s shaders=%s %s %d/%d",
+		G.Version, tostring(G.cv_sv_players:GetBool()), G.Lite and G.Lite.remix and "remix" or (G.Lite and G.Lite.on and "lite" or "gpu"),
+		s.prefix, s.state, s.have or 0, s.need or 0))
+	describe("player", p)
+	local rag = p:GetRagdollEntity()
+	if IsValid(rag) then describe("ragdoll", rag) end
+end, nil, "Report the local player's blood type and shader status in the console")

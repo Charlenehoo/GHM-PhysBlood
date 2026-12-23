@@ -147,6 +147,7 @@ function R.Feed(p, pos, vol, radiusU, kind, tr, oxy, btype)
 			if excess > vStop * 0.9 + 0.8 then
 				local y = sqrt(max(radiusU * radiusU - off * off, 0)) * 0.85
 				local at = q + D * y
+                if p.rxContact then at=pos+(at-pos)*p.rxContact end
 				if Spawn(p, at, excess, oxy, btype, Info(tr, p), D, steep) then
 					cell.v = cell.v - excess
 					taken = taken + excess
@@ -399,6 +400,115 @@ local function StepSlide(h, dt)
 	end
 end
 
+-- One small, shared RT. Cache only the two directional components on a live
+-- wall patch. Defer readback to PostRender and service at most one patch/frame.
+local bankRT,bankMat
+local size=80
+local function bake(p)
+    local gpu=G.GPU
+    if not gpu or gpu.isDX11 or not p.slot then return end
+    local base=p.channelMap and p.channelTex
+    local bump=p.bmap and p.bumpTex
+    if not base and not bump then return end
+    bankMat=bankMat or gpu.Mat("wall_bank","clip_vs30","wallbank_ps30",{["$tcsize0"]=4},false)
+    bankRT=bankRT or gpu.RT("wall_bank",size,size,IMAGE_FORMAT_RGBA8888)
+    if not bankMat or bankMat:IsError() or not bankRT or bankRT:IsError() then return end
+    local units=G.Surfaces.PATCH_UNITS
+    local function affine(t,j,x,y)
+        gpu.SetC(bankMat,j,t.s:Dot(p.U)*units,t.t:Dot(p.U)*units,t.s:Dot(p.V)*units,t.t:Dot(p.V)*units)
+        gpu.SetC(bankMat,j+1,(p.origin:Dot(t.s)+t.so)%1,(p.origin:Dot(t.t)+t.to)%1,x,y)
+    end
+    affine(p.channelMap or p.bmap,0,1/units,1/units)
+    affine(p.bmap or p.channelMap,2,bump and p.bumpKind or 0,base and 1 or 0)
+    bankMat:SetTexture("$basetexture",base or bump)
+    bankMat:SetTexture("$texture1",bump or base)
+    render.PushRenderTarget(bankRT)
+    local ok,data=pcall(function()
+        render.SetMaterial(bankMat)
+        gpu.FullQuad(size,size)
+        render.CapturePixels()
+        local rows={}
+        for y=0,size-1 do
+            local row={}
+            for x=0,size-1 do
+                local a,b=render.ReadPixel(x,y)
+                row[x+1]=string.char(a,b)
+            end
+            rows[y+1]=table.concat(row)
+        end
+        return table.concat(rows)
+    end)
+    render.PopRenderTarget()
+    if ok then p.wallBank=data R.stats.banks=(R.stats.banks or 0)+1 end
+end
+local function patch(h)
+    local p=h.bankPatch
+    local units=G.Surfaces.PATCH_UNITS
+    if p and p.plane==h.plane and G.Surfaces.patches[p.key]==p then
+        local rel=h.pos-p.origin
+        local u,v=rel:Dot(p.U),rel:Dot(p.V)
+        if u>=0 and u<units and v>=0 and v<units then return p end
+    end
+    p=G.Surfaces.GetPatch(h.pos,h.N,false)
+    h.bankPatch=p
+    return p
+end
+local function follow()
+    return not Lite() and G.cv.surfbump:GetBool() and G.cv.wicking:GetFloat()>0
+end
+hook.Add("PostRender","ghmpb_wall_sample",function()
+    if #R.heads==0 or not G.cv.enable:GetBool() or not follow() or render.GetRenderTarget() then return end
+    for _,h in ipairs(R.heads) do
+        if not h.dead and not h.slide and abs(h.N.z)<.60 then
+            local p=patch(h)
+            if p and not p.bankTried and p.slot and (p.channelTex or p.bumpTex) then
+                p.bankTried=true
+                bake(p)
+                return
+            end
+        end
+    end
+end)
+local function field(data,x,y)
+    local offset=(math.Clamp(floor(x),0,size-1)+size*math.Clamp(floor(y),0,size-1))*2
+    local u,v=string.byte(data,offset+1,offset+2)
+    return u/255,v/255
+end
+local function steerBank(h,ds,theta)
+    if not follow() or abs(h.N.z)>=.60 then return theta end
+    local p=patch(h)
+    if not p or not p.wallBank then return theta end
+    local rel=h.pos-p.origin
+    local scale=size/G.Surfaces.PATCH_UNITS
+    local u,v=rel:Dot(p.U)*scale,rel:Dot(p.V)*scale
+    local right=h.T:Dot(p.U)>0 and 1 or -1
+    local down=h.D:Dot(p.V)>0 and 1 or -1
+    local m=p.wallBank
+    local deep,joint=field(m,u,v)
+    local a,b=field(m,u,v+down)
+    local l,ls=field(m,u-right,v+.55*down)
+    local r,rs=field(m,u+right,v+.55*down)
+    local strength=math.min(G.cv.wicking:GetFloat(),1.5)
+    local lat=math.Clamp((r-l)*1.45,-1,1)
+    local hor=math.max(joint,b*.62)
+    if h.crossFor and h.crossFor>0 then
+        h.crossFor=h.crossFor-ds
+        if deep>.56 or hor<.16 then h.crossFor=0 end
+    elseif hor>.46 and deep<.47 and h.dist>(h.nextTurn or 0) then
+        h.side=((rs-ls)*.8+lat+.26*math.sin(h.seed+h.dist*.44)>0) and 1 or -1
+        h.crossFor=.5+1.65*hor
+        h.nextTurn=h.dist+h.crossFor+1.15
+    end
+    local goal=lat*.98+theta*(1-.83*math.max(deep,a))
+    if (h.crossFor or 0)>0 then goal=h.side*(.82+.64*hor) end
+    local prev=h.turn or theta
+    h.turn=prev+math.Clamp(goal-prev,-.37,.37)
+    local angle=math.Clamp(theta+(h.turn-theta)*strength,-1.47,1.47)
+    if abs(angle-theta)>.22 then R.stats.guided=(R.stats.guided or 0)+1 end
+    return angle
+end
+
+
 R.HZ = 30
 local function StepHeads(dt)
 	local amount = Amount()
@@ -412,8 +522,8 @@ local function StepHeads(dt)
 		elseif not h.dead then
 			h.age = h.age + dt
 			local sf = h.surf
-			local rough = sf.rough or 0.5
-			local hold = Hold(sf)
+			local rough = h.rxRough or sf.rough or 0.5
+            local hold = Hold(sf) * (h.rxRough and (.70+.60*rough) or 1)
 			local w = Width(h.vol, h.wm)
 			local clot = math.Clamp(h.age / math.max(coagT * 0.5, 5), 0, 1)
 			local vStop = hold * w / h.steep * 0.8 * (1 + 1.5 * clot * clot)
@@ -449,6 +559,9 @@ local function StepHeads(dt)
 					local wave = h.a1 * math.sin(h.k1 * h.dist + h.p1) + h.a2 * math.sin(h.k2 * h.dist + h.p2)
 					h.steer = h.steer * exp(-ds * (lat and 0.3 or 1.2))
 					h.theta = math.Clamp(wave * (onTrail and 0.2 or 1) + h.steer, -0.45, 0.45)
+					if G.Lite and G.Lite.remix then
+                    h.theta=G.Remix.WallSteer(h,ds,h.theta)
+                else h.theta=steerBank(h,ds,h.theta) end
 					local dir = h.D * math.cos(h.theta) + h.T * math.sin(h.theta)
 					if Move(h, dir, ds) then
 						h.dist = h.dist + ds

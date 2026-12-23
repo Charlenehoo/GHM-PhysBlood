@@ -55,7 +55,7 @@ float4 main(PS_INPUT i) : COLOR
 	float3 P = i.wpos.xyz;
 	float3 Ng = normalize(i.wnrm.xyz);
 	float2 uv0 = i.uv.xy;
-	float tx = SC0.z;
+	float tx = abs(SC0.z);
 	// Exact view-invariant world texel size (cm) from screen Jacobian, strictly outside dynamic branches
 	float3 dpX = cross(ddx(P), ddy(P));
 	float2 du1 = ddx(uv0), du2 = ddy(uv0);
@@ -74,10 +74,10 @@ float4 main(PS_INPUT i) : COLOR
 	if (smoothMode > 1.5)
 	{
 		float2 q = uv0 / tx * 0.45;
-		uv += (float2(ghmpb_vnoise(q), ghmpb_vnoise(q + 37.1)) - 0.5) * tx * (1.4 * warpScale);
+		uv += (float2(ghmpb_vnoise(q), ghmpb_vnoise(q + 37.1)) - 0.5) * tx * (0.52 * warpScale);
 		// (1.19.0b: a finer second octave - blood on skin creeps along pores and fine creases, scaled to world metric)
 		float2 q2 = q * 2.7 + 11.3;
-		uv += (float2(ghmpb_vnoise(q2), ghmpb_vnoise(q2 + 23.7)) - 0.5) * tx * (0.7 * warpScale);
+		uv += (float2(ghmpb_vnoise(q2), ghmpb_vnoise(q2 + 23.7)) - 0.5) * tx * (0.14 * warpScale);
 	}
 	float altF;
 	float4 fm = fetchFilmA(uv, tx, cubic, altF);
@@ -90,13 +90,13 @@ float4 main(PS_INPUT i) : COLOR
 	// cloth wicks blood along its fibres; world-metric micro-edge keeps torso/limb rivulets as crisp as the head
 	float fab = ghmpb_fabric();
 	float2 uvPx = uv0 / tx;
-	float fibre = 0.65 + 0.7 * ghmpb_vnoise(uvPx * float2(0.8, 0.27) + 3.0);
-	float microEdge = 0.62 * ghmpb_vnoise(uvPx * float2(2.3, 1.2) + 5.1)
-	                + 0.38 * ghmpb_vnoise(uvPx * float2(4.9, 2.9) + 19.4);
+	float fibre = 0.80 + 0.4 * ghmpb_vnoise(uvPx * float2(0.8, 0.27) + 3.0);
+	float microEdge = 0.62 * ghmpb_vnoise(uvPx * float2(.85, .45) + 5.1)
+	                + 0.38 * ghmpb_vnoise(uvPx * float2(1.7, 1.0) + 19.4);
 	float coarse = saturate((texCm - 0.055) / 0.14);
 	float amountC = amount * lerp(1.0, fibre, fab);
-	amountC *= lerp(1.0, saturate(microEdge * 1.9 - 0.32), (1.0 - smoothstep(0.006, 0.07, amount)) * coarse);
-	float aw = max(fwidth(amountC) * 1.1, 2e-4);   // (1.25.0: a smoother edge)
+	amountC *= lerp(1.0, saturate(microEdge * .42 + .74), (1.0 - smoothstep(0.006, 0.07, amount)) * coarse);
+	float aw = max(fwidth(amountC) * 1.04, .0032);   // (1.25.0: a smoother edge)
 	float cov = cubic ? smoothstep(0.004 - aw, 0.004 + aw, amountC) : smoothstep(0.0015, 0.03, amountC);
 	cov = lerp(cov, smoothstep(0.002, 0.022, amountC), fab * 0.45);
 	// cloth: tight capillary halo so fine streaks on jackets/shirts stay razor-separated instead of merging into blobs
@@ -121,8 +121,14 @@ float4 main(PS_INPUT i) : COLOR
 	}
 
 	float3 slope;
-	float hv = ghmpb_visH(h, s) / 19.05;
-	if (cubic)
+	// Boost live height and neighbour gradients together, retaining the UV normal field.
+#if GHMPB_STATIC
+    const float reliefScale = 19.05;
+#else
+    const float reliefScale = 12.8;
+#endif
+    float hv = ghmpb_visH(h, s) / reliefScale;
+    if (cubic)
 	{
 		slope = ghmpb_surfGrad(P, Ng, hv);
 	}
@@ -130,8 +136,8 @@ float4 main(PS_INPUT i) : COLOR
 	{
 		float hL = fetchFilm(uv - float2(tx, 0), tx, false).x, hR = fetchFilm(uv + float2(tx, 0), tx, false).x;
 		float hU = fetchFilm(uv - float2(0, tx), tx, false).x, hD = fetchFilm(uv + float2(0, tx), tx, false).x;
-		float dhdu = (ghmpb_visH(hR, s) - ghmpb_visH(hL, s)) * 0.5 / tx / 19.05;
-		float dhdv = (ghmpb_visH(hD, s) - ghmpb_visH(hU, s)) * 0.5 / tx / 19.05;
+		float dhdu = (ghmpb_visH(hR, s) - ghmpb_visH(hL, s)) * 0.5 / tx / reliefScale;
+		float dhdv = (ghmpb_visH(hD, s) - ghmpb_visH(hU, s)) * 0.5 / tx / reliefScale;
 		slope = dhdu * Tw / max(dot(Tw, Tw), 1e-8) + dhdv * Bw / max(dot(Bw, Bw), 1e-8);
 	}
 
@@ -142,6 +148,15 @@ float4 main(PS_INPUT i) : COLOR
 
 	GHMPB_Film f;
 	f.h = h; f.s = s; f.clot = fm.z; f.slope = slope;
+#if GHMPB_STATIC
+    // Keep the bead relief in the same UV frame as the simulated film.
+    float2 beadUV = uvPx*float2(.165,.103);
+    float2 bead = ghmpb_vnoise_grad(beadUV+3.16);
+    float beadWet = smoothstep(.024,.29,h)*(1.0-.52*fab);
+    float footprint = max(length(ddx(beadUV)),length(ddy(beadUV)));
+    beadWet *= 1.0-smoothstep(.22,.85,footprint);
+    f.slope = slope*(1.0+.45*beadWet)+mul(float3(bead,0),tbn)*(.245*beadWet);
+#endif
 	f.alt = altF;
 	f.oxy = oxyF;
 	f.flowPos = uv;
@@ -174,6 +189,18 @@ float4 main(PS_INPUT i) : COLOR
 	{
 		// skin / cloth: the model's own texture is the albedo, so fb / albedo is already detail free
 		col = ghmpb_shadeFilm(fb, fb, albedo, Ng, P, f, q, SC18.z, SC18.x, SC18.y);
+		// Red light scattered back out of dark fibres. Track the lit cloth
+		// rather than a fixed minimum brightness. Leave heat damage and
+		// other blood types alone.
+		float tintWord = max(SC1.y,-col.r);
+		float elemWord = max(SC3.w,-col.g);
+		if (ghmpb_pairCodeAt(tintWord)<.5 && floor(max(SC18.w,-col.b)/4.)<.5)
+		{
+			float warm = min(.075,1.15*ghmpb_luma(fb));
+			warm *= 1.-ghmpb_elemFieldAt(elemWord,524288.,16.)/15.;
+			col = max(col,warm*float3(1.,.026,.018));
+		}
+		col = lerp(col, dot(col, float3(.2126,.7152,.0722)), (SC0.z < 0.0 ? 0.11 : 0.0));
 		col = lerp(fb, col, saturate(cov * fade));
 		col = lerp(col, fb * float3(0.6, 0.47, 0.46), wick * fade * 0.38);     // damp cloth: subtle capillary rim
 	}

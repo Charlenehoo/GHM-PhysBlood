@@ -5,5 +5,4 @@
 #define GHMPB_SHARP 1
 #define GHMPB_GLOSSY 1
 #define GHMPB_ARMA 1
-#define GHMPB_CAZ 1
 #include "ghmpb_surface_main.h"

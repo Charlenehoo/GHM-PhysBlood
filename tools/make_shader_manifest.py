@@ -35,11 +35,11 @@ GHMPB.ShaderPack = {
 	},
 }
 ''' % (version, notes.replace('"', "'"), url, source, page, '\n'.join(rows))
-start = src.find('-- (1.26.6) the shader pack this version is built for')
+start = src.find('GHMPB.ShaderPack = {')
 if start >= 0:
-    end = src.find('\n}\n', start) + 3
-    src = src[:start] + block + src[end:]
+    end = src.index('\n}', start) + 2
+    src = src[:start] + block[block.index('GHMPB.ShaderPack = {'):].rstrip() + src[end:]
 else:
-    src = src.rstrip('\n') + '\n\n' + block
+    src = src.rstrip() + '\n\n' + block
 open(lua, 'w', encoding='utf-8', newline='\n').write(src)
 print('%s: %d files, version %s' % (lua, len(files), version))

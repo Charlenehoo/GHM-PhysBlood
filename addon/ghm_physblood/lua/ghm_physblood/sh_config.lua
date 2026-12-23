@@ -9,25 +9,25 @@ G.LIVE_RANGE = 9000
 G.cv_sv_enable = CreateConVar("ghmpb_sv_enable", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED }, "GHM PhysBlood: master switch (server)")
 G.cv_sv_suppress = CreateConVar("ghmpb_sv_suppress_default", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
 	"GHM PhysBlood: disable the engine's own blood particles/decals on NPCs so only simulated blood is used")
-G.cv_sv_bleed = CreateConVar("ghmpb_sv_bleed_scale", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED }, "GHM PhysBlood: bleeding amount multiplier", 0, 5)
+G.cv_sv_bleed = CreateConVar("ghmpb_sv_bleed_scale", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED }, "GHM PhysBlood: bleeding amount multiplier", 0)
 G.cv_sv_players = CreateConVar("ghmpb_sv_players", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED }, "GHM PhysBlood: players bleed too")
 G.cv_sv_physmin = CreateConVar("ghmpb_sv_physics_min", "20", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: minimum physics / crush damage that makes a body bleed (corpses need twice as much)", 0, 1000)
+	"GHM PhysBlood: minimum physics / crush damage that makes a body bleed (corpses need twice as much)", 0)
 G.cv_sv_physcd = CreateConVar("ghmpb_sv_physics_cooldown", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: seconds between physics-impact bleeds on the same body", 0, 30)
+	"GHM PhysBlood: seconds between physics-impact bleeds on the same body", 0)
 G.cv_sv_physrate = CreateConVar("ghmpb_sv_physics_rate", "15", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: max physics-impact bleeds per second on the whole server", 1, 200)
+	"GHM PhysBlood: max physics-impact bleeds per second on the whole server", 1)
 G.cv_sv_hitrate = CreateConVar("ghmpb_sv_hit_rate", "120", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: max blood hit messages per second on the whole server (all damage)", 10, 1000)
+	"GHM PhysBlood: max blood hit messages per second on the whole server (all damage)", 10)
 
 G.cv_sv_elem = CreateConVar("ghmpb_sv_elements", "1", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
 	"GHM PhysBlood: blood reacts to fire, cold, electricity, lasers, acid, energy balls and blasts (the server sends them, wet blood conducts)", 0, 1)
 G.cv_sv_elecdmg = CreateConVar("ghmpb_sv_elec_damage", "12", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: shock damage to an NPC or player standing in wet blood that electricity runs through (0 = arcs only)", 0, 200)
+	"GHM PhysBlood: shock damage to an NPC or player standing in wet blood that electricity runs through (0 = arcs only)", 0)
 G.cv_sv_elecrange = CreateConVar("ghmpb_sv_elec_range", "700", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: how far (units) electricity runs through connected wet blood", 50, 4000)
+	"GHM PhysBlood: how far (units) electricity runs through connected wet blood", 50)
 G.cv_sv_wettime = CreateConVar("ghmpb_sv_wet_time", "240", { FCVAR_ARCHIVE, FCVAR_REPLICATED },
-	"GHM PhysBlood: seconds a pool of blood stays wet (conducts) on the server; small stains and spatter less, big pools more", 10, 3600)
+	"GHM PhysBlood: seconds a pool of blood stays wet (conducts) on the server; small stains and spatter less, big pools more", 10)
 G.EL = { HEAT = 1, COLD = 2, ELEC = 3, LASER = 4, ACID = 5, DISSOLVE = 6, WAVE = 7, RAD = 8, PLASMA = 9, HOT = 10, DUST = 11 }
 G.EL_NAMES = { "heat", "cold", "electricity", "laser", "acid", "dissolve", "shock wave", "radiation", "plasma", "hot metal", "blast dust" }
 G.ACID_TYPE = 2
@@ -62,6 +62,10 @@ function G.IsDotTick(dmg)
 end
 
 if CLIENT then
+	function G.IsFlowNPC(ent)
+		return IsValid(ent) and (ent:IsNPC() or (ent.IsNextBot and ent:IsNextBot()) or ent.ghmpbNPCFlow == true)
+	end
+
 	local function C(name, def, help, mn, mx)
 		return CreateClientConVar(name, def, true, false, help, mn, mx)
 	end
@@ -69,145 +73,148 @@ if CLIENT then
 		-- (1.26.8) sent to the server (user info): with Z-City it sends Z-City's own blood effects to the players who
 		-- switched PhysBlood off
 		enable       = CreateClientConVar("ghmpb_enable", "1", true, true, "GHM PhysBlood: client master switch", 0, 1),
-		rendermode   = C("ghmpb_render_mode", "0", "Renderer: 0 automatic (the shaders when their files are installed, else lite), 1 shaders, 2 lite (no custom shaders: stains, pools, decals and sprites)", 0, 2),
-		litemax      = C("ghmpb_lite_stains", "8000", "Lite renderer: how many stains stay on the world (the oldest go first)", 200, 50000),
+		rendermode   = C("ghmpb_render_mode", "0", "Renderer: 0 automatic, 1 custom shaders, 2 Lite, 3 RTX Remix compatibility", 0, 3),
+		litemax      = C("ghmpb_lite_stains", "8000", "Lite renderer: how many stains stay on the world (the oldest go first)", 200),
 		-- (1.26.8) GHM: "make it that it shows the best blood system out of the box, let players tweak it in settings
 		-- themselves" - the defaults are the Ultra preset, and the automatic tuning (adaptive quality, the size of the fight)
 		-- is off by default
 		quality      = C("ghmpb_quality", "4", "Cell resolution: 1 low, 2 medium, 3 high, 4 ultra (256 world / 512 body; enable ghmpb_ultra_512 for 512 world)", 1, 4),
 		ultra512     = C("ghmpb_ultra_512", "0", "Use 512x512 world patches on Ultra (4x GPU & VRAM cost over 256x256, which is already 3 mm/texel)", 0, 1),
 		smooth       = C("ghmpb_smooth", "2", "Blood edge smoothing: 0 raw cells, 1 bicubic + anti-aliased, 2 + organic edges", 0, 2),
-		simhz        = C("ghmpb_sim_hz", "30", "Cell simulation steps per second", 10, 60),
-		maxents      = C("ghmpb_max_entities", "8", "Max bleeding models simulated at once", 1, 32),
+		simhz        = C("ghmpb_sim_hz", "30", "Cell simulation steps per second", 10),
+		maxents      = C("ghmpb_max_entities", "8", "Max bleeding models simulated at once", 1),
 		perfadapt    = C("ghmpb_perf_adaptive", "1", "Hold the frame rate: far, hidden and settled blood loses detail first when frames get slow", 0, 1),
-		perffps      = C("ghmpb_perf_target_fps", "60", "Frame rate the adaptive quality aims for", 20, 240),
-		maxpatches   = C("ghmpb_max_patches", "32", "Max live world cells (stains / pools being simulated)", 4, 128),
-		maxdrops     = C("ghmpb_max_particles", "4000", "Max flying droplets", 100, 6000),
+		perffps      = C("ghmpb_perf_target_fps", "60", "Frame rate the adaptive quality aims for", 20),
+		maxpatches   = C("ghmpb_max_patches", "32", "Maximum world patches in motion. The video memory budget can reduce this limit.", 4),
+		npcflow      = C("ghmpb_npc_flow", "1", "Follow NPC movement and pulse. In shader mode wet paths guide runs and cloth wicks liquid sideways.", 0, 1),
+		classicstains = C("ghmpb_classic_stains", "0", "Restore the original size and volume of new character stains", 0, 1),
+		stainsize    = C("ghmpb_body_stain_size", "0.65", "Spread on characters when classic stains are off", 0.3),
+		hdrcorrect   = C("ghmpb_hdr_correction", "1", "Reduce excess blood colour saturation while Source HDR is active", 0, 1),
+		maxdrops     = C("ghmpb_max_particles", "4000", "Max flying droplets", 100),
 		native       = C("ghmpb_native", "1", "Use the C++ droplet solver module if installed", 0, 1),
 		vram         = C("ghmpb_vram_mb", "2048", "Video memory the blood may use (MB). Limits are lowered automatically to fit", 256, 16384),
-		absorb       = C("ghmpb_density", "3.53", "Optical density of blood (higher = darker, more opaque)", 0.2, 4),
-		gloss        = C("ghmpb_gloss", "1", "Gloss: how sharp the shine of wet blood is (higher = a crisper mirror, lower = a softer sheen)", 0.2, 3),
-		normaldepth  = C("ghmpb_normal_depth", "1.6", "Strength of the film relief (dynamic normals)", 0, 6),
-		reflect      = C("ghmpb_reflections", "1", "Shine: strength of the reflections and highlights on blood (1 = physically correct)", 0, 3),
+		absorb       = C("ghmpb_density", "3.53", "Optical density of blood (higher = darker, more opaque)", 0.2),
+		gloss        = C("ghmpb_gloss", "1", "Gloss: how sharp the shine of wet blood is (higher = a crisper mirror, lower = a softer sheen)", 0.2),
+		normaldepth  = C("ghmpb_normal_depth", "1.6", "Strength of the film relief (dynamic normals)", 0),
+		reflect      = C("ghmpb_reflections", "1", "Shine: strength of the reflections and highlights on blood (1 = physically correct)", 0),
 		surfaceenh   = C("ghmpb_surface_enhanced", "1", "Enhanced two-pass world blood surface shader (dynamic fluid normals, footprint dents, porous capillary soaking, meniscus refraction, caustics & tamed SSR; 0 = classic single-pass surface shader)", 0, 1),
 		wallshader   = C("ghmpb_wall_shader", "1", "Per-pixel wet-to-dry PBR wall blood shader for CRB splats (normals, wall bump bleed-through, specular highlights & porous soaking; 0 = legacy flat Modulate)", 0, 1),
-		poollook     = C("ghmpb_pool_look", "1", "Wetness: how wet fresh blood looks (1 = physical; higher = even thin smears read as liquid, lower = tacky and dull)", 0, 2),
-		freshwet     = C("ghmpb_fresh_wet", "2.5", "Fresh blood wetness: how much wetter blood looks while it is fresh - it shines more (4x at 2.5) and thin films, splatter and runs read as liquid, until the blood gels (1 = only the Wetness and Shine settings)", 1, 3),
-		froth        = C("ghmpb_froth", "1", "Froth on fresh blood: lung blood, bright spurts and hard impacts bring bubbles that float with the pool and burst over a minute (0 = none)", 0, 2),
-		screen       = C("ghmpb_screen", "1", "Blood on your screen: drops and close spatter that reach your view stick to it, run down and fade; a lot of blood turns into a thick layer you cannot see through (multiplier, 0 = off)", 0, 2),
-		screenfade   = C("ghmpb_screen_fade", "14", "Blood on your screen: seconds until it has dried and faded away", 3, 60),
-		screenblur   = C("ghmpb_screen_blur", "1", "Blood on your screen: how out of focus it looks. Your eye focuses past a drop sitting right on the lens, so it reads as a soft blur while the world behind it stays sharp (0 = sharp)", 0, 3),
+		poollook     = C("ghmpb_pool_look", "1", "Wetness: how wet fresh blood looks (1 = physical; higher = even thin smears read as liquid, lower = tacky and dull)", 0),
+		freshwet     = C("ghmpb_fresh_wet", "2.5", "Fresh blood wetness: how much wetter blood looks while it is fresh - it shines more (4x at 2.5) and thin films, splatter and runs read as liquid, until the blood gels (1 = only the Wetness and Shine settings)", 1),
+		froth        = C("ghmpb_froth", "1", "Froth on fresh blood: lung blood, bright spurts and hard impacts bring bubbles that float with the pool and burst over a minute (0 = none)", 0),
+		screen       = C("ghmpb_screen", "1", "Blood on your screen: drops and close spatter that reach your view stick to it, run down and fade; a lot of blood turns into a thick layer you cannot see through (multiplier, 0 = off)", 0),
+		screenfade   = C("ghmpb_screen_fade", "14", "Blood on your screen: seconds until it has dried and faded away", 3),
+		screenblur   = C("ghmpb_screen_blur", "1", "Blood on your screen: how out of focus it looks. Your eye focuses past a drop sitting right on the lens, so it reads as a soft blur while the world behind it stays sharp (0 = sharp)", 0),
 		vmblood      = C("ghmpb_vm_blood", "1", "Blood from close hits on your first-person hands and weapon (0 = off)", 0, 1),
-		vmfade       = C("ghmpb_vm_fade", "0", "Blood on your first-person hands and weapon: 0 = it dries and stays until you die, otherwise seconds until it wears off", 0, 600),
-		holes        = C("ghmpb_holes", "1", "Bullet holes on bodies: an entry hole where a round went in, an exit hole where it came out (size multiplier, 0 = none). Off by itself while GHM FLESH draws its own wounds", 0, 2),
-		ripples      = C("ghmpb_pool_ripples", "1", "Drops landing in a wet pool send a ring wave through it, and blood welling into a pool from a body stirs its surface (multiplier, 0 = none)", 0, 3),
-		slide        = C("ghmpb_drop_slide", "1", "Fast drops: part of a fast, flat drop skids on as a droplet that ends in a bead (0 = off, 1 = short skids, 2 = long thin rivulets - the 1.19 look)", 0, 2),
+		vmfade       = C("ghmpb_vm_fade", "0", "Blood on your first-person hands and weapon: 0 = it dries and stays until you die, otherwise seconds until it wears off", 0),
+		holes        = C("ghmpb_holes", "1", "Bullet holes on bodies: an entry hole where a round went in, an exit hole where it came out (size multiplier, 0 = none). Off by itself while GHM FLESH draws its own wounds", 0),
+		ripples      = C("ghmpb_pool_ripples", "1", "Drops landing in a wet pool send a ring wave through it, and blood welling into a pool from a body stirs its surface (multiplier, 0 = none)", 0),
+		slide        = C("ghmpb_drop_slide", "1", "Fast drops: part of a fast, flat drop skids on as a droplet that ends in a bead (0 = off, 1 = short skids, 2 = long thin rivulets - the 1.19 look)", 0),
 		-- (1.26.8) off by default: the probes' extra views made the engine's shadows of bodies lying in the blood flicker
-		reflprobes   = C("ghmpb_reflect_probes", "0", "Reflection probes: how many groups of blood get a live reflection of what stands round them (rendered views, refreshed while you play; 0 = the map's cubemap only)", 0, 6),
-		reflbudget   = C("ghmpb_reflect_budget", "20", "Reflection probes: milliseconds a second they may spend rendering their views (higher = they keep up faster with what moves)", 2, 200),
+		reflprobes   = C("ghmpb_reflect_probes", "0", "Reflection probes: how many groups of blood get a live reflection of what stands round them (rendered views, refreshed while you play; 0 = the map's cubemap only)", 0),
+		reflbudget   = C("ghmpb_reflect_budget", "20", "Reflection probes: milliseconds a second they may spend rendering their views (higher = they keep up faster with what moves)", 2),
 		maplights    = C("ghmpb_map_lights", "1", "Highlights on wet blood from the lamps of the map, dynamic lights, projected textures and other players' flashlights", 0, 1),
-		streak       = C("ghmpb_streak_max", "3.5", "Longest a drop stain gets (length / width): flat, fast hits leave longer stains up to this (10 = no limit, the old long streaks)", 1.5, 10),
+		streak       = C("ghmpb_streak_max", "3.5", "Longest a drop stain gets (length / width): flat, fast hits leave longer stains up to this (10 = no limit, the old long streaks)", 1.5),
 		-- (1.26.10) GHM's colours are the defaults (fresh brightness 3, was 2.55; the rest were his already). Each player is
 		-- asked once, on the first start, whether to take them or to set their own (cl_menu.lua M.ColourChoice)
-		colFresh     = C("ghmpb_color_fresh", "3", "Brightness of fresh (wet) blood: higher = lighter, redder; lower = darker", 0.3, 3),
-		colDry       = C("ghmpb_color_dry", "0.9", "Brightness of dried / old blood, and how dark wet blood turns as it clots and ages: higher = lighter rust-brown; lower = darker, blacker", 0.3, 3),
-		colHue       = C("ghmpb_color_hue", "0", "Blood hue: + towards orange-scarlet, - towards deep crimson / purple", -1, 1),
+		colFresh     = C("ghmpb_color_fresh", "3", "Brightness of fresh (wet) blood: higher = lighter, redder; lower = darker", 0.3),
+		colDry       = C("ghmpb_color_dry", "0.9", "Brightness of dried / old blood, and how dark wet blood turns as it clots and ages: higher = lighter rust-brown; lower = darker, blacker", 0.3),
+		colHue       = C("ghmpb_color_hue", "0", "Blood hue: + towards orange-scarlet, - towards deep crimson / purple", -1),
 		-- (1.26.6) the player's own colours for red blood (Look > Your own blood colours)
 		colCustom    = C("ghmpb_color_custom", "1", "Use your own blood colours (ghmpb_color_blood / ghmpb_color_dense) for red blood", 0, 1),
 		colBlood     = C("ghmpb_color_blood", "255 10 0", "Your blood colour: a thin film of fresh blood on a light floor, \"R G B\" 0-255"),
 		colDense     = C("ghmpb_color_dense", "171 9 0", "Your dense blood colour: a deep pool, \"R G B\" 0-255"),
-		thickness    = C("ghmpb_thickness", "1.6", "How thick blood stays before it spreads (surface pinning)", 0.5, 4),
-		-- (1.26.12) GHM: players can choose thicker looking pools
-		-- (1.26.12) from Cazanu Blood Pools (used with his permission): his blood-surface map, as GHM PhysBlood for Arma 3 uses it
-		pooldetail   = C("ghmpb_pool_detail", "1", "Pool detail: the blood-surface map of Cazanu Blood Pools on pools, as in GHM PhysBlood for Arma 3 - fine relief and a little shade variation in the liquid", 0, 1),
+		thickness    = C("ghmpb_thickness", "1.6", "How thick blood stays before it spreads (surface pinning)", 0.5),
 		glossy       = C("ghmpb_glossy", "1", "Glossy blood: wet blood on the world reflects more (Fresnel 0.065; the physical value is 0.027) - about 2.4x the reflection seen from above", 0, 1),
 		thickpools   = C("ghmpb_thick_pools", "0", "Thick pools: blood on the world stands deeper before it spreads (1.8x the Thickness setting) and its surface relief is stronger - rounder, raised pools with darker middles", 0, 1),
-		viscosity    = C("ghmpb_viscosity", "1", "Blood viscosity multiplier (higher = slower runs)", 0.3, 4),
+		viscosity    = C("ghmpb_viscosity", "1", "Blood viscosity multiplier (higher = slower runs)", 0.3),
 		coag         = C("ghmpb_coagulation", "1", "Blood coagulates (clots, stops flowing, darkens)", 0, 1),
 		-- (1.26.8) GHM's drying settings are the defaults (clotting 535 s, drying 1816 s, soaking 0.28, fresh blood soaks in
 		-- slowly 1.46; they were 180 / 240 / 1 / 1): blood stays wet, glossy and liquid much longer. The ranges go further
 		-- so the "Cold and damp" conditions keep their place relative to them
-		coagtime     = C("ghmpb_coag_time", "535", "Seconds until spilled blood is mostly clotted", 15, 1800),
-		drytime      = C("ghmpb_drytime", "1816", "Seconds for thin wet blood to dry into stain (thick pools take longer)", 20, 7200),
-		timelapse    = C("ghmpb_timelapse", "1", "Time-lapse: drying, clotting and the ageing of dried blood run this many times faster (1 = real time; 10 = ten minutes of drying in one)", 1, 30),
-		drybody      = C("ghmpb_dry_bodies", "1", "Drying speed of blood on bodies - skin and clothes (multiplier)", 0.1, 5),
-		dryporous    = C("ghmpb_dry_porous", "1", "Drying speed on porous surfaces - concrete, brick, plaster, wood, soil, sand, gravel, grass, carpet, paper (multiplier)", 0.1, 5),
-		drysealed    = C("ghmpb_dry_sealed", "1", "Drying speed on sealed surfaces - tile, paint, metal, glass, rubber, stone, grates (multiplier)", 0.1, 5),
-		drycold      = C("ghmpb_dry_cold", "1", "Drying speed on ice and snow (multiplier; they already keep blood wet about twice as long)", 0.1, 5),
-		soakdelay    = C("ghmpb_soak_delay", "1.46", "Fresh blood soaks in slowly: porous ground takes up only a little of a fresh pool's edge at first and more and more as the blood ages through clotting (multiplier of that delay; 0 = full rate at once, the 1.26.0 look)", 0, 3),
-		soak         = C("ghmpb_soak_speed", "0.28", "How fast porous surfaces and clothes drink blood in (multiplier, 0 = nothing soaks in)", 0, 4),
-		crust        = C("ghmpb_dry_crust", "0.6", "How much the skin of clotted blood slows the drying of the blood under it (0 = not at all, 0.95 = clotted pools stay wet underneath for a long time)", 0, 0.95),
-		motion       = C("ghmpb_motion", "1", "How much body motion pushes blood around (0..1)", 0, 1),
+		coagtime     = C("ghmpb_coag_time", "535", "Seconds until spilled blood is mostly clotted", 15),
+		drytime      = C("ghmpb_drytime", "1816", "Seconds for thin wet blood to dry into stain (thick pools take longer)", 20),
+		timelapse    = C("ghmpb_timelapse", "1", "Time-lapse: drying, clotting and the ageing of dried blood run this many times faster (1 = real time; 10 = ten minutes of drying in one)", 1),
+		drybody      = C("ghmpb_dry_bodies", "1", "Drying speed of blood on bodies - skin and clothes (multiplier)", 0.1),
+		dryporous    = C("ghmpb_dry_porous", "1", "Drying speed on porous surfaces - concrete, brick, plaster, wood, soil, sand, gravel, grass, carpet, paper (multiplier)", 0.1),
+		drysealed    = C("ghmpb_dry_sealed", "1", "Drying speed on sealed surfaces - tile, paint, metal, glass, rubber, stone, grates (multiplier)", 0.1),
+		drycold      = C("ghmpb_dry_cold", "1", "Drying speed on ice and snow (multiplier; they already keep blood wet about twice as long)", 0.1),
+		soakdelay    = C("ghmpb_soak_delay", "1.46", "Fresh blood soaks in slowly: porous ground takes up only a little of a fresh pool's edge at first and more and more as the blood ages through clotting (multiplier of that delay; 0 = full rate at once, the 1.26.0 look)", 0),
+		soak         = C("ghmpb_soak_speed", "0.28", "How fast porous surfaces and clothes drink blood in (multiplier, 0 = nothing soaks in)", 0),
+		crust        = C("ghmpb_dry_crust", "0.6", "How much the skin of clotted blood slows the drying of the blood under it (0 = not at all, 0.95 = clotted pools stay wet underneath for a long time)", 0),
+		motion       = C("ghmpb_motion", "1", "How much body motion pushes blood around (0..1)", 0),
+		branching    = C("ghmpb_pool_branches", "1", "Spread large pools into connected lobes on hard ground", 0),
+		wicking      = C("ghmpb_wicking", "1", "Draw liquid along narrow surface channels (0 off, 1 normal, 2 stronger)", 0),
 		surfbump     = C("ghmpb_surface_normals", "1", "Thin blood and dried stains follow the normal map of the surface they lie on, and its grooves draw the blood along them (deep pools level it out)", 0, 1),
 		uvmirror     = C("ghmpb_uv_mirror", "1", "Models whose legs / arms share one mirrored texture get separate blood for each side (1), or share it (0: the blood shows on both)", 0, 1),
-		runs         = C("ghmpb_wall_runs", "1", "Runs on walls: how readily wet blood on walls and steep slopes runs down in rivulets (0 = off, higher = more runs)", 0, 4),
-		runspeed     = C("ghmpb_run_speed", "1", "Speed of runs on walls (multiplier)", 0.25, 3),
-		bleedtrail   = C("ghmpb_bleed_trail", "1", "Bleeders who keep moving leave a trail of drops on the ground, elongated in the direction of travel; arteries add a gush per heartbeat (0 = off)", 0, 3),
-		blades       = C("ghmpb_blade_blood", "1", "Melee weapons carry blood: cast-off follows the real swing, and a bloody weapon drips along the way it is carried (0 = off)", 0, 3),
+		runs         = C("ghmpb_wall_runs", "1", "Runs on walls: how readily wet blood on walls and steep slopes runs down in rivulets (0 = off, higher = more runs)", 0),
+		runspeed     = C("ghmpb_run_speed", "1", "Speed of runs on walls (multiplier)", 0.25),
+		bleedtrail   = C("ghmpb_bleed_trail", "1", "Bleeders who keep moving leave a trail of drops on the ground, elongated in the direction of travel; arteries add a gush per heartbeat (0 = off)", 0),
+		blades       = C("ghmpb_blade_blood", "1", "Melee weapons carry blood: cast-off follows the real swing, and a bloody weapon drips along the way it is carried (0 = off)", 0),
 		water        = C("ghmpb_water", "1", "Blood in water: drops, wounds, runs and pools reaching water make clouds that spread and fade", 0, 1),
-		wateramt     = C("ghmpb_water_amount", "1", "How strongly blood clouds in water show (multiplier)", 0.2, 4),
-		watertime    = C("ghmpb_water_time", "90", "Longest time a blood cloud in water lasts (seconds)", 10, 600),
-		waterwash    = C("ghmpb_water_wash", "1", "How fast blood on bodies and surfaces under water washes off into the water (0 = it stays)", 0, 3),
+		wateramt     = C("ghmpb_water_amount", "1", "How strongly blood clouds in water show (multiplier)", 0.2),
+		watertime    = C("ghmpb_water_time", "90", "Longest time a blood cloud in water lasts (seconds)", 10),
+		waterwash    = C("ghmpb_water_wash", "1", "How fast blood on bodies and surfaces under water washes off into the water (0 = it stays)", 0),
 		smear        = C("ghmpb_smear", "1", "Bloody bodies leave smears where they slide or are dragged, and push / wipe pools", 0, 1),
-		smearamt     = C("ghmpb_smear_amount", "1", "How much blood a sliding body leaves behind (multiplier)", 0, 3),
+		smearamt     = C("ghmpb_smear_amount", "1", "How much blood a sliding body leaves behind (multiplier)", 0),
 		pickup       = C("ghmpb_smear_pickup", "1", "Bodies moving through pools pick up blood (and carry it on)", 0, 1),
 		castoff      = C("ghmpb_castoff", "1", "Blood flung off bloody weapons on the back swing (cast-off lines on ceilings / walls)", 0, 1),
 		foot         = C("ghmpb_footprints", "1", "Characters walking through wet blood leave bloody footprints", 0, 1),
-		footamt      = C("ghmpb_footprint_amount", "1", "How much blood each footprint leaves (multiplier)", 0, 3),
+		footamt      = C("ghmpb_footprint_amount", "1", "How much blood each footprint leaves (multiplier)", 0),
 		footnpc      = C("ghmpb_footprint_npcs", "1", "NPCs leave footprints too (not only players)", 0, 1),
 		hands        = C("ghmpb_hand_prints", "1", "Bloody hands leave hand prints on floors and walls, and finger streaks where they are dragged", 0, 1),
-		handamt      = C("ghmpb_hand_amount", "1", "How much blood each hand print / finger streak leaves (multiplier)", 0, 3),
+		handamt      = C("ghmpb_hand_amount", "1", "How much blood each hand print / finger streak leaves (multiplier)", 0),
 		props        = C("ghmpb_props", "1", "Props touch blood: they soak up or get bloody in pools, smear when dragged and splash when dropped in", 0, 1),
-		propamt      = C("ghmpb_props_amount", "1", "How much blood props pick up and smear (multiplier)", 0, 3),
+		propamt      = C("ghmpb_props_amount", "1", "How much blood props pick up and smear (multiplier)", 0),
 		tyres        = C("ghmpb_tyre_tracks", "1", "Vehicles leave tyre tracks and skid marks after driving through blood", 0, 1),
-		tyreamt      = C("ghmpb_tyre_amount", "1", "How much blood tyres pick up and print (multiplier)", 0, 3),
-		splash       = C("ghmpb_splash", "1", "Splashes when bodies, props or tyres hit pools (multiplier, 0 = none)", 0, 3),
+		tyreamt      = C("ghmpb_tyre_amount", "1", "How much blood tyres pick up and print (multiplier)", 0),
+		splash       = C("ghmpb_splash", "1", "Splashes when bodies, props or tyres hit pools (multiplier, 0 = none)", 0),
 		flesh        = C("ghmpb_flesh", "1", "GHM FLESH: limbs it cuts off bleed from the stump and keep their blood", 0, 1),
-		fleshbleed   = C("ghmpb_flesh_bleed", "1", "GHM FLESH: how much a stump bleeds (multiplier)", 0, 3),
-		physblood    = C("ghmpb_physics_blood", "1", "Blood from physics impacts: thrown, dropped or colliding bodies (multiplier, 0 = none)", 0, 3),
-		physcd       = C("ghmpb_physics_cooldown", "1", "Seconds between physics-impact bleeds on the same body", 0.1, 10),
+		fleshbleed   = C("ghmpb_flesh_bleed", "1", "GHM FLESH: how much a stump bleeds (multiplier)", 0),
+		physblood    = C("ghmpb_physics_blood", "1", "Blood from physics impacts: thrown, dropped or colliding bodies (multiplier, 0 = none)", 0),
+		physcd       = C("ghmpb_physics_cooldown", "1", "Seconds between physics-impact bleeds on the same body", 0.1),
 		-- (1.26.13) GHM: "disable bloodpooling on impact for ragdolls" - off by default
 		smashpool    = C("ghmpb_ragdoll_impact_pool", "0", "A pool under a body that hits something hard (a long fall, a hard throw): 1 = on, 0 = only the splash of drops", 0, 1),
-		unevenness   = C("ghmpb_floor_unevenness", "1", "Micro relief of floors and walls (a few mm): pools on floors fill its shallow dips and worn grooves and grow lobes, bays and dry islands; runs on walls meander (0 = perfectly flat, round pools)", 0, 3),
-		poolsize     = C("ghmpb_pool_size", "1", "How much blood a dying body loses into its pool (multiplier)", 0, 5),
-		bloodvol     = C("ghmpb_blood_volume", "4000", "Blood a human body can lose in total (ml); other creatures scale with their size", 500, 20000),
-		corpsebleed  = C("ghmpb_corpse_bleed_time", "180", "Seconds after death a body can still bleed (fully for the first 30 s, then less and less)", 10, 3600),
+		unevenness   = C("ghmpb_floor_unevenness", "1", "Micro relief of floors and walls (a few mm): pools on floors fill its shallow dips and worn grooves and grow lobes, bays and dry islands; runs on walls meander (0 = perfectly flat, round pools)", 0),
+		poolsize     = C("ghmpb_pool_size", "1", "How much blood a dying body loses into its pool (multiplier)", 0),
+		bloodvol     = C("ghmpb_blood_volume", "4000", "Blood a human body can lose in total (ml); other creatures scale with their size", 500),
+		corpsebleed  = C("ghmpb_corpse_bleed_time", "180", "Seconds after death a body can still bleed (fully for the first 30 s, then less and less)", 10),
 		aftermath    = C("ghmpb_aftermath", "1", "Keep settled blood in a cheap static aftermath layer", 0, 1),
 		forever      = C("ghmpb_keep_forever", "0", "Aftermath never fades (only map cleanup / the cap removes it)", 0, 1),
-		aftfade      = C("ghmpb_aftermath_fade", "20", "Minutes before aftermath blood fades out (if not kept forever)", 1, 600),
-		aftmax       = C("ghmpb_aftermath_max", "800", "Max aftermath world patches (76 x 76 cm each)", 16, 4096),
-		aftbodies    = C("ghmpb_aftermath_bodies", "48", "Max bodies keeping baked blood", 4, 256),
+		aftfade      = C("ghmpb_aftermath_fade", "20", "Minutes before aftermath blood fades out (if not kept forever)", 1),
+		aftmax       = C("ghmpb_aftermath_max", "800", "Max aftermath world patches (76 x 76 cm each)", 16),
+		aftbodies    = C("ghmpb_aftermath_bodies", "48", "Max bodies keeping baked blood", 4),
 		aftres       = C("ghmpb_aftermath_res", "256", "Aftermath world patch resolution (128 / 256 / 512)", 128, 512),
-		settle       = C("ghmpb_settle_time", "25", "Seconds of no new blood before a world patch settles into the aftermath layer", 5, 600),
-		spray        = C("ghmpb_spray", "1", "Droplet spray amount multiplier (all sprays)", 0, 4),
+		settle       = C("ghmpb_settle_time", "25", "Seconds of no new blood before a world patch settles into the aftermath layer", 5),
+		spray        = C("ghmpb_spray", "1", "Droplet spray amount multiplier (all sprays)", 0),
 		style        = CreateClientConVar("ghmpb_splatter_style", "realistic", true, false, "Last applied splatter style (display only)"),
-		sEntry       = C("ghmpb_splat_entry", "1", "Entry wound back-spatter (multiplier)", 0, 6),
-		sExit        = C("ghmpb_splat_exit", "1", "Exit wound spray (multiplier)", 0, 6),
-		sMelee       = C("ghmpb_splat_melee", "1", "Blade / blunt melee spray, flung along the swing (multiplier)", 0, 6),
-		sKill        = C("ghmpb_splat_kill", "0", "Extra burst on the killing blow (multiplier)", 0, 6),
-		sRadial      = C("ghmpb_splat_radial", "1", "Hits close to the floor (a body lying down, a head on the ground): the spray of fine dots thrown onto the floor round it - mostly forward along the bullet, some back towards the shooter (multiplier)", 0, 6),
-		sBlast       = C("ghmpb_splat_blast", "1", "Explosions: the directional burst of blood thrown away from the blast (multiplier)", 0, 6),
-		sWound       = C("ghmpb_splat_wound", "1", "Blood painted on the body around each wound (multiplier)", 0, 5),
-		sSize        = C("ghmpb_splat_size", "1", "Droplet size (multiplier)", 0.3, 3),
-		sSpeed       = C("ghmpb_splat_speed", "1", "Droplet speed / throw distance (multiplier)", 0.25, 3),
-		sSpread      = C("ghmpb_splat_spread", "1", "Spray cone width (multiplier)", 0.3, 3),
-		sArtery      = C("ghmpb_arterial_strength", "1", "Arterial jet flow and height (multiplier)", 0, 6),
+		sEntry       = C("ghmpb_splat_entry", "1", "Entry wound back-spatter (multiplier)", 0),
+		sExit        = C("ghmpb_splat_exit", "1", "Exit wound spray (multiplier)", 0),
+		sMelee       = C("ghmpb_splat_melee", "1", "Blade / blunt melee spray, flung along the swing (multiplier)", 0),
+		sKill        = C("ghmpb_splat_kill", "0", "Extra burst on the killing blow (multiplier)", 0),
+		sRadial      = C("ghmpb_splat_radial", "1", "Hits close to the floor (a body lying down, a head on the ground): the spray of fine dots thrown onto the floor round it - mostly forward along the bullet, some back towards the shooter (multiplier)", 0),
+		sBlast       = C("ghmpb_splat_blast", "1", "Explosions: the directional burst of blood thrown away from the blast (multiplier)", 0),
+		sWound       = C("ghmpb_splat_wound", "1", "Blood painted on the body around each wound (multiplier)", 0),
+		sSize        = C("ghmpb_splat_size", "1", "Droplet size (multiplier)", 0.3),
+		sSpeed       = C("ghmpb_splat_speed", "1", "Droplet speed / throw distance (multiplier)", 0.25),
+		sSpread      = C("ghmpb_splat_spread", "1", "Spray cone width (multiplier)", 0.3),
+		sArtery      = C("ghmpb_arterial_strength", "1", "Arterial jet flow and height (multiplier)", 0),
 		geyser       = C("ghmpb_geyser", "0", "Samurai-film blood fountain from fatal neck / head / torso wounds", 0, 1),
-		bleed        = C("ghmpb_bleed", "1", "Client bleeding amount multiplier", 0, 5),
+		bleed        = C("ghmpb_bleed", "1", "Client bleeding amount multiplier", 0),
 		pools        = C("ghmpb_pools", "1", "Allow blood pools / world stains", 0, 1),
 		elements     = C("ghmpb_elements", "1", "Blood reacts to fire (boils, dries, chars), cold (freezes, steams), electricity (arcs), lasers, acid, energy balls and blasts", 0, 1),
 		elemsteam    = C("ghmpb_elem_steam", "1", "Steam from fresh blood in the cold and from boiling blood; smoke from charring", 0, 1),
 		freeze       = C("ghmpb_freeze", "1", "Blood freezes on ice and snow, and outdoors in sub-zero weather (StormFox 2)", 0, 1),
 		flies        = C("ghmpb_flies", "1", "Flies come to pools of blood and to the dead (outdoors and in the warm; none in the cold)", 0, 1),
-		fliesamt     = C("ghmpb_flies_amount", "1", "How many flies come (multiplier)", 0, 3),
-		fliesmax     = C("ghmpb_flies_max", "80", "Most flies simulated at once", 0, 400),
+		fliesamt     = C("ghmpb_flies_amount", "1", "How many flies come (multiplier)", 0),
+		fliesmax     = C("ghmpb_flies_max", "80", "Most flies simulated at once", 0),
 		fliessnd     = C("ghmpb_flies_sound", "1", "The buzz of flies near you", 0, 1),
 		blastdust    = C("ghmpb_blast_dust", "1", "Explosions kick up dust from the ground (sand, snow, soil, concrete, plaster...) that sticks to fresh blood", 0, 1),
 		matlook      = C("ghmpb_material_look", "1", "Blood looks different on each surface (soaked-in stains, halos on porous ground, grain on sand / gravel / grass / carpet, snow and ice sparkle)", 0, 1),
 		nodecals     = C("ghmpb_remove_engine_decals", "1", "Remove the engine's blood decals (bullet splats) from bodies the mod bleeds, while the server replaces the engine's blood", 0, 1),
 		mist         = C("ghmpb_mist", "1", "Blood mist puffs on impacts", 0, 1),
 		bounce       = C("ghmpb_drop_bounce", "1", "Drops that hit at a grazing angle skip on (ricochet streaks) and fast splashes throw secondary droplets", 0, 1),
-		trail        = C("ghmpb_drop_trail", "1", "Length of the motion trail of flying drops (0 = none, 1 = camera shutter)", 0, 2),
+		trail        = C("ghmpb_drop_trail", "1", "Length of the motion trail of flying drops (0 = none, 1 = camera shutter)", 0),
 		hang         = C("ghmpb_drop_hang", "1", "Blood gathers into hanging drops that swell and drip (chins, noses, ledges, ceilings)", 0, 1),
 		facebleed    = C("ghmpb_face_bleed", "1", "Nose / mouth / ear bleeding from head, neck and chest trauma", 0, 1),
 		arterial     = C("ghmpb_arterial", "1", "Arterial spurting from hit arteries", 0, 1),
@@ -688,11 +695,13 @@ function G.BloodTypeOf(ent)
 	local cls = ent:GetClass()
 	if G.NoBleedClass[cls] then return nil end
 	local clsType = G.ClassBloodType[cls]
-	local mdlType = G.ModelBloodType(ent:GetModel())
-	if mdlType == false and not clsType then return nil end
 	local c = ent:GetNW2Int("ghmpb_blood", -2)
-	if c <= -10 then return -10 - c end
-	local living = ent:IsPlayer() or ent:IsNPC() or (ent.IsNextBot and ent:IsNextBot())
+	if c <= -10 and c > -10 - G.BLOOD_TYPES then return -10 - c end
+	local player = ent:IsPlayer()
+	local mdlType = G.BLOOD_RED
+	if not player then mdlType = G.ModelBloodType(ent:GetModel()) end
+	if mdlType == false and not clsType then return nil end
+	local living = player or ent:IsNPC() or (ent.IsNextBot and ent:IsNextBot())
 	if not living then
 		if ent:IsRagdoll() or cls == "prop_ragdoll" then
 			if mdlType == false then return nil end

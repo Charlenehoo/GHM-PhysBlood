@@ -1,81 +1,53 @@
-# GHM PhysBlood
+# GHM PhysBlood for Garry's Mod
 
-Physically simulated blood for Garry's Mod: flying droplets with real drag and break-up, forensic spatter, blood that
-flows, pools, clots and dries on the world and on bodies, footprints and smears.
+[Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3824094759) · [Downloads and checksums](https://github.com/ky1001/GHM-PhysBlood/releases/latest) · [2.1.17 changes](docs/CHANGES_2.1.17.md)
 
-- **Steam Workshop:** https://steamcommunity.com/sharedfiles/filedetails/?id=3824094759
-- **Shader pack download:** [Releases](https://github.com/ky1001/GHM-PhysBlood/releases/latest)
+PhysBlood simulates flying drops, spreading pools, wet wall streaks, drying, footprints and blood on characters.
 
-This repository is the complete, readable source of the mod: the Lua addon (not obfuscated), the HLSL shaders, the
-optional C++ module, the installer, the tools and the tests. The shader pack on the releases page is built from it by
-GitHub Actions. It replaces the old Google Drive download.
+## Which files do I need?
 
-## What is where
-
-| Folder | What it is |
+| Setup | What to install |
 |---|---|
-| `addon/ghm_physblood/` | The Garry's Mod addon: `lua/autorun/ghm_physblood.lua` loads every module in `lua/ghm_physblood/` (56 files, about 28,500 lines of Lua). Same code as the Workshop addon, without its textures and models. |
-| `shadersrc/` | HLSL source of the GPU simulation and shading (Shader Model 3, Source SDK `screenspace_general` style). The core is in `ghmpb_sim_main.h`, `ghmpb_shade.h`, `ghmpb_surface_main.h`, `ghmpb_surf_split.h`, `ghmpb_body_main.h`, `ghmpb_common.h` and `ghmpb_dust.h`; the `*_ps30.hlsl` / `*_vs30.hlsl` files are thin wrappers. |
-| `prebuilt/shaders/fxc/` | The 39 compiled shaders (`ghmpbc03_*.vcs`, Shader Model 3) that go into the Workshop addon and the shader pack. |
-| `native/` | `ghm_physblood.cpp`: the optional C++ module (`require("ghmpb_native_v6")`): droplet solver, culling, wet-floor grid and corpse look-ups; and `build.sh` to build it. |
-| `installer/` | The plain-batch installer and uninstaller that ship in the shader pack. |
-| `tools/` | Pack builder, shader manifest writer, texture and spatter-data generators. |
-| `tests/` | `mp_mock/`: a mocked GMod for LuaJIT with behaviour tests; `*.py`: NumPy reference of the cell solver. |
-| `docs/` | The full manual (`README_1.25.1_full.md`), engineering notes and change logs. |
+| Regular Garry's Mod | Subscribe on Steam. All 41 shaders and the Lua droplet solver are included. |
+| GMod RTX with compatibility rendering | Use the same addon. Automatic mode detects supported Remix clients. |
+| GMod RTX with GPU pools, wet wall flow and airborne mist | Install the addon and **GHM_PhysBlood_RTX_Remix_x64_2.1.17.zip**. |
+| Optional faster droplet calculations on Windows x64 | **GHM_PhysBlood_Droplets_x64_2.1.17.zip** works independently of the Remix renderer. |
+| Manual repair of loose shader files | **GHM_PhysBlood_Shaders_2.1.17.zip** contains the matching `ghmpbc22_` shaders. |
 
-## The shader pack
+Steam carries all gameplay assets. The GitHub source archives alone cannot run the addon. If Workshop is disabled in your RTX client, use `gmad` to extract your subscribed GMA to `garrysmod/addons/ghm_physblood` in that client. Keep only one copy active.
 
-Since 1.26.11 the compiled shaders ship inside the Workshop addon (Garry's Mod allows `shaders/fxc/*.vcs` in addons),
-so the Workshop version needs no extra download. The Workshop does not allow DLLs, so the optional native module comes
-only from this pack. The pack is also the fix for players who still have older loose shader copies in
-`garrysmod/shaders/fxc` (those override the addon's files); the mod detects that and links here.
+## Enable RTX Remix
 
-What the zip contains:
+1. Start with a working Windows x64 GMod RTX installation. Close the game and back up any previous PHYSblood Remix files.
+2. Extract the **RTX Remix** ZIP. Merge `garrysmod` and `rtx-remix` into the game root. You should have `garrysmod/lua/bin/gmcl_ghmpb_remix_win64.dll` and `rtx-remix/mods/ghm_physblood/mod.usda` with six DDS files.
+3. Enable ray tracing in your RTX client. On a Sandbox map run `ghmpb_remix_info`. Look for `active true`, `D3D11 CS5` and increasing draw counts with a pool in view.
 
-| File | What it does |
-|---|---|
-| `garrysmod/shaders/fxc/ghmpbc03_*.vcs` | Compiled GPU shaders. Garry's Mod loads them through its `screenspace_general` material; they run on the graphics card only. |
-| `garrysmod/lua/bin/gmcl_ghmpb_native_v6_win32.dll`, `_win64.dll` | Optional C++ module, built in GitHub Actions from `native/ghm_physblood.cpp`. It talks to the game only through the public GMod Lua API, imports nothing but `KERNEL32.dll` and `msvcrt.dll` (the build log prints the import table), and does no networking or file access. |
-| `Install_GHM_PhysBlood_Shaders.bat` | Plain batch file (no PowerShell, nothing encoded, no downloads). Finds Garry's Mod, shows the folder, asks, then copies the two folders above. Deletes nothing. |
-| `Uninstall_GHM_PhysBlood_Shaders.bat` | Removes exactly those files after asking. |
-| `SHA256SUMS.txt` | Checksums of every file in the pack. |
+The console message about the Lua droplet solver is normal without the separate accelerator. Compatibility mode keeps growing pools and stains available if the GPU module is absent. See [settings and limits](native/remix/INSTALL.txt) for surface support, hardware requirements and removal. The companion leaves global RTX settings alone.
 
-**Install:** close Garry's Mod, extract the zip, then run `Install_GHM_PhysBlood_Shaders.bat` or copy the zip's
-`garrysmod` folder over your GarrysMod folder (the one with `gmod.exe`). `ghmpb_shader_check` in the console shows
-whether the shaders are installed.
+## Troubleshooting
 
-**Check a download:** every release is built by the `Build` workflow from a tagged commit, and the release notes link
-the build log and list the SHA-256 of the zip and the DLLs. Releases also carry a signed build-provenance attestation:
+- Run `ghmpb_menu` and open **Quality** to check your renderer. Changing renderers clears existing blood.
+- Run `ghmpb_shader_check` for regular GMod. The matching pack has 41 files under `ghmpbc22_`.
+- If player blood looks wrong, run `ghmpb_player_check` and include the output and model name in your report.
+- This release has no 32-bit module. Leave any quarantined files in quarantine. The built-in Lua solver works without a native module.
 
-```
-gh attestation verify GHM_PhysBlood_Shaders_<version>.zip --repo ky1001/GHM-PhysBlood
-```
+You can check downloaded ZIPs against `SHA256SUMS.txt`. Verify GitHub build provenance with `gh attestation verify <download.zip> --repo ky1001/GHM-PhysBlood`.
 
-## Building
+## Build and verify
 
-**Native module** (Linux or WSL, MinGW-w64):
+The [build workflow](.github/workflows/build.yml) uses Windows x64, MSVC 2022, the Windows SDK, Python 3 and the pinned Facepunch headers. In an x64 Developer Command Prompt at the repository root run
 
-```
-sudo apt install mingw-w64
+```bat
 git clone https://github.com/Facepunch/gmod-module-base.git native/gmod-module-base
-bash native/build.sh              # -> native/out/gmcl_ghmpb_native_v6_win32.dll / _win64.dll
-bash tools/make_pack.sh           # -> dist/GHM_PhysBlood_Shaders_<version>.zip
+git -C native/gmod-module-base checkout e0156e5f96cd0bad8eed738f0d20e2c9a14b2a0d
+native\build-x64.cmd
+python tools\make_pack.py
 ```
 
-**Shaders:** compile the `*_ps30.hlsl` / `*_vs30.hlsl` wrappers with Valve's ShaderCompile from the Source SDK 2013
-(output prefix `ghmpbc03_`), or with the Windows SDK's `fxc /T ps_3_0 /E main`. The world film shaders (`surface`,
-`surfstatic`, `surfbase`, `surfcoat`) sit at the edge of ps_3_0 and are compiled at the default optimisation level (/O1);
-the world solver (`sim`) and the body film shaders (`bodyfilm`, `bodystatic`) at /O3. Compiled this way the sources give
-byte-identical shaders to the ones in `prebuilt/` (checked up to 1.26.13; the 2.0.1 shaders were compiled from these
-sources on Windows and have not been rebuilt here). After a shader change, run
-`python3 tools/make_shader_manifest.py prebuilt/shaders/fxc addon/ghm_physblood/lua/ghm_physblood/sh_shaderver.lua <version> "<notes>"`
-so the in-game check knows the new files.
+The regular Shader Model 3 sources live in `shadersrc`. Run `python tools/verify_shaders.py` with the Windows SDK's FXC installed to compare recompilation against `prebuilt/shaders/fxc`. Run `python tools/make_pack.py --shaders-only` to package the shaders alone. The x64 D3D11 compute shaders are built from `native/remix`. The renderer reads its wall masks from the mounted Workshop data at startup.
 
-**Tests** (LuaJIT): `cd tests/mp_mock && luajit test_client_lite.lua` (each `test_*.lua` runs on its own). They
-were written for 1.26.8; a few pin older defaults and report failures on newer versions.
+The Lua addon is under `addon/ghm_physblood`. `tests/mp_mock` contains older LuaJIT tests, some of which assume earlier defaults. The original manual and historical release notes are under `docs`.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). Copyright (c) 2026 GalaxyHighMarshal (GHM).
-Valve's Source SDK shader headers in `shadersrc/` keep their own licence, and the Workshop assets are not part of this
-repository: see [THIRD_PARTY.md](THIRD_PARTY.md).
+Copyright (c) 2026 GalaxyHighMarshal (GHM). GHM code is under the [MIT licence](LICENSE). See [third-party notices and Workshop asset terms](THIRD_PARTY.md).

@@ -1,0 +1,40 @@
+#usda 1.0
+(
+    defaultPrim = "RootNode"
+)
+def Xform "RootNode"
+{
+    def Scope "Looks"
+    {
+        def Material "mat_A58BDCB92B570FE6"
+        {
+            token outputs:mdl:surface.connect = </RootNode/Looks/mat_A58BDCB92B570FE6/Shader.outputs:out>
+            def Shader "Shader"
+            {
+                uniform token info:implementationSource = "sourceAsset"
+                custom asset info:mdl:sourceAsset = @AperturePBR_Opacity.mdl@
+                custom token info:mdl:sourceAsset:subIdentifier = "AperturePBR_Opacity"
+                custom asset inputs:diffuse_texture = @./pool.dds@
+                custom float inputs:metallic_constant = 0
+                custom float inputs:reflection_roughness_constant = 0.315
+                custom asset inputs:reflectionroughness_texture = @./pool_rough.dds@
+                token outputs:out
+            }
+        }
+        def Material "mat_60B6077B09FB593D"
+        {
+            token outputs:mdl:surface.connect = </RootNode/Looks/mat_60B6077B09FB593D/Shader.outputs:out>
+            def Shader "Shader"
+            {
+                uniform token info:implementationSource = "sourceAsset"
+                custom asset info:mdl:sourceAsset = @AperturePBR_Opacity.mdl@
+                custom token info:mdl:sourceAsset:subIdentifier = "AperturePBR_Opacity"
+                custom asset inputs:diffuse_texture = @./pool.dds@
+                custom float inputs:metallic_constant = 0
+                custom float inputs:reflection_roughness_constant = 0.315
+                custom asset inputs:reflectionroughness_texture = @./pool_rough.dds@
+                token outputs:out
+            }
+        }
+    }
+}

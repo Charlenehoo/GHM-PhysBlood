@@ -47,6 +47,7 @@ local function Content()
 	end
 	n = AddDir("models/ghmpb/", "%.mdl$", n)
 	n = AddDir("data_static/ghmpb/vat/", "%.dat$", n)
+	n = AddDir("data_static/ghmpb/remix/", "%.dat$", n)
 	MsgC(Color(120, 200, 255), "[GHM PhysBlood] ", color_white, "no Workshop item found: " .. n .. " content files are sent through the server's downloads (set ghmpb_sv_workshop_id to use the Workshop)\n")
 end
 Content()
@@ -65,7 +66,9 @@ net.Receive("ghmpb_svset", function(_, ply)
 	ply.ghmpbSetT = now + 0.05
 	local name, value = net.ReadString(), net.ReadString()
 	if not G.SV_SETTABLE[name] or not GetConVar(name) then return end
-	if not string.match(value, "^%-?[%d%.]+$") then return end
+	if not string.match(value, "^%-?%d*%.?%d*$") then return end
+    local number = tonumber(value)
+    if not number or math.abs(number) > 2147483647 then return end
 	RunConsoleCommand(name, value)
 	MsgC(Color(120, 200, 255), "[GHM PhysBlood] ", color_white, ply:Nick() .. " set " .. name .. " " .. value .. "\n")
 end)

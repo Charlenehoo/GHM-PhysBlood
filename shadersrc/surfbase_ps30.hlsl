@@ -3,5 +3,4 @@
 #define GHMPB_POOL_V2 1
 #define GHMPB_GLOSSY 1
 #define GHMPB_ARMA 1
-#define GHMPB_CAZ 1
 #include "ghmpb_surf_split.h"
