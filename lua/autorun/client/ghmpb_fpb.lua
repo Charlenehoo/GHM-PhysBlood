@@ -10,9 +10,10 @@
 	    player:GetHands() (the engine gmod_hands entity) while not in a vehicle.
 	    Its model and skeleton differ from the player model.
 
-	Blood targets the currently visible arm representation:
+	Blood targets the currently visible representation:
 	  - IsHandBoneMappable(player, bone) == true -> fpbHands, with the hit point
 	    and ray direction carried by the hit bone's local frame
+	  - head/neck hits -> Player (FPB hides the Body head subtree)
 	  - otherwise -> Body, at the original pos/dir (no positional remap)
 
 	The mappable hand-bone set is owned by FPB. Only Mappable bones are switched
@@ -45,9 +46,13 @@
 	FirstPersonBody.FirstPersonActiveChanged migrates blood between the player and
 	the props covered by death, third person, observer mode or Config.Enabled.
 	Deactivation moves old Body/Hands data to the player before FPB clears them;
-	activation moves player blood to the new Body/Hands. E.Impact records are kept
-	for the player's current life and cleared on death; surface blood created
-	before recording, or through paths other than E.Impact, is not recoverable.
+	activation moves player blood to the new Body/Hands except head/neck blood,
+	which stays on Player because the new Body hides that subtree. Head/neck
+	E.Impact calls are recorded separately and replayed on Player, since the
+	Body -> Player domain transfer replaces Player's whole E domain. E.Impact
+	records are kept for the player's current life and cleared on death; surface
+	blood created before recording, or through paths other than E.Impact, is not
+	recoverable.
 ----------------------------------------------------------------------------]] --
 
 if SERVER then return end
@@ -64,6 +69,13 @@ end
 local function isFiniteVector(v)
 	if not v then return false end
 	return isFiniteNumber(v.x) and isFiniteNumber(v.y) and isFiniteNumber(v.z)
+end
+
+local function isHeadNeckBone(ent, bone)
+	local A = GHMPB and GHMPB.Anatomy
+	if type(bone) ~= "number" or not (A and A.RegionFromHit) then return false end
+	local region = A.RegionFromHit(ent, bone, 0)
+	return region == A.HEAD or region == A.NECK
 end
 
 local function seedType(target, player)
@@ -102,7 +114,8 @@ end
 
 ---@param target Entity
 ---@param player Player
-local function replayHandImpacts(target, player)
+---@param scope string
+local function replayImpacts(target, player, scope)
 	local G = GHMPB
 	local U = G and G.U
 	local E = G and G.Entities
@@ -113,7 +126,7 @@ local function replayHandImpacts(target, player)
 	replayingImpact = true
 	local ok, err = pcall(function()
 		for _, rec in ipairs(impactRecords) do
-			if not rec.applied[target] then
+			if (rec.scope or "hand") == scope and not rec.applied[target] then
 				local bone = target.LookupBone and target:LookupBone(rec.bone)
 				if bone and isFiniteVector(rec.lp) then
 					local wpos, wnrm = U.BoneToWorld(target, bone, rec.lp, rec.ln)
@@ -129,7 +142,15 @@ local function replayHandImpacts(target, player)
 		end
 	end)
 	replayingImpact = false
-	if not ok then ErrorNoHalt("GHM PhysBlood FPB impact replay: " .. tostring(err) .. "\n") end
+	if not ok then ErrorNoHalt("GHM PhysBlood FPB " .. scope .. " impact replay: " .. tostring(err) .. "\n") end
+end
+
+local function replayHandImpacts(target, player)
+	replayImpacts(target, player, "hand")
+end
+
+local function replayHeadImpacts(player)
+	replayImpacts(player, player, "head")
 end
 
 local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, bone, extra)
@@ -138,9 +159,8 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 	local U = G and G.U
 	local fpb = FirstPersonBody
 	local player = LocalPlayer()
-	if not (U and U.BoneToLocal and IsValid(ent) and IsValid(player) and player:Alive() and pos) then return end
+	if not (U and U.BoneToLocal and fpb and IsValid(ent) and IsValid(player) and player:Alive() and pos) then return end
 	if not isFiniteVector(pos) then return end
-	if not (fpb and fpb.IsHandBoneMappableStatic) then return end
 	local hands = rawHands()
 	local isHands = ent == hands and hands ~= nil
 	if not isHands and ent ~= rawBody() and ent ~= player then return end
@@ -149,7 +169,10 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 		bone = U.NearestBone(ent, pos)
 	end
 	if not bone then return end
-	if not fpb:IsHandBoneMappableStatic(ent, bone) then return end
+	local isHead = ent == player and isHeadNeckBone(ent, bone)
+	if not isHead then
+		if not (fpb and fpb.IsHandBoneMappableStatic and fpb:IsHandBoneMappableStatic(ent, bone)) then return end
+	end
 	local name = ent.GetBoneName and ent:GetBoneName(bone)
 	if not name or name == "__INVALIDBONE__" then return end
 	local lp, ln = U.BoneToLocal(ent, bone, pos, normal)
@@ -159,6 +182,7 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 	if vel and not isFiniteVector(vel) then vel = nil end
 	local rec = {
 		bone = name,
+		scope = isHead and "head" or "hand",
 		lp = Vector(lp),
 		ln = ln and Vector(ln) or nil,
 		vel = vel and Vector(vel) or nil,
@@ -296,21 +320,26 @@ local function isActiveHandBone(player, bone)
 	return false
 end
 
-local function moveBodyBlood(source, target, player, onlyActiveHandBones)
+local function moveBodyBlood(source, target, player, onlyActiveHandBones, boneFilter)
 	local G = GHMPB
 	local W = G and G.Wounds
 	if not (W and W.Body and W.bodies and IsValid(source) and IsValid(target) and source ~= target) then return end
 	local sourceBody = W.bodies[source]
 	if not sourceBody then return end
+	local function allowed(bone)
+		if boneFilter and not boneFilter(bone) then return false end
+		if onlyActiveHandBones and not isActiveHandBone(player, bone) then return false end
+		return true
+	end
 	local movedWounds, movedEmitters = {}, {}
 	for _, wound in ipairs(sourceBody.wounds) do
-		if not onlyActiveHandBones or isActiveHandBone(player, wound.bone) then
+		if allowed(wound.bone) then
 			local mapped = mapBoneByName(source, target, wound.bone)
 			if mapped then movedWounds[#movedWounds + 1] = { wound = wound, bone = mapped } end
 		end
 	end
 	for _, emitter in ipairs(sourceBody.emitters) do
-		if emitter.bone ~= nil and (not onlyActiveHandBones or isActiveHandBone(player, emitter.bone)) then
+		if emitter.bone ~= nil and allowed(emitter.bone) then
 			local mapped = mapBoneByName(source, target, emitter.bone)
 			if mapped then movedEmitters[#movedEmitters + 1] = { emitter = emitter, bone = mapped } end
 		end
@@ -345,15 +374,20 @@ local function moveBodyBlood(source, target, player, onlyActiveHandBones)
 	while #targetBody.emitters > 8 do table.remove(targetBody.emitters, 1) end
 end
 
-local function moveHandHoles(source, target, player, onlyActiveHandBones)
+local function moveHandHoles(source, target, player, onlyActiveHandBones, boneFilter)
 	local G = GHMPB
 	local H = G and G.Holes
 	if not (H and H.bodies and IsValid(source) and IsValid(target) and source ~= target) then return end
 	local sourceBody = H.bodies[source]
 	if not sourceBody then return end
+	local function allowed(bone)
+		if boneFilter and not boneFilter(bone) then return false end
+		if onlyActiveHandBones and not isActiveHandBone(player, bone) then return false end
+		return true
+	end
 	local moved = {}
 	for _, hole in ipairs(sourceBody.holes) do
-		if hole.bone and (not onlyActiveHandBones or isActiveHandBone(player, hole.bone)) then
+		if hole.bone and allowed(hole.bone) then
 			local name = hole.bname or (source.GetBoneName and source:GetBoneName(hole.bone))
 			if name and name ~= "__INVALIDBONE__" then
 				local mapped = target.LookupBone and target:LookupBone(name)
@@ -430,6 +464,7 @@ local function migrateFpbBlood(player, clearRecords)
 		end
 	end
 	replayHandImpacts(player, player)
+	replayHeadImpacts(player)
 	-- fpbHands uses the arms model; its E domain is left on the prop after the
 	-- failed E.Transfer. Replayed hand impacts are already in the player's domain.
 	if hands and hands ~= player then clearHandsSource(hands) end
@@ -445,6 +480,18 @@ local function migratePlayerToFpb(player, body, hands)
 		G.Render.Transfer(player, body, true)
 		if hadDomain and not G.Entities.domains[player] then syncImpactsAfterTransfer(player, body) end
 	end
+	-- Player head/neck blood stays on Player: the new Body hides that whole
+	-- subtree. Move it back after the same-model R.Transfer and restore the
+	-- head E impacts that the Player E domain lost in that transfer.
+	local function headNeck(bone)
+		return isHeadNeckBone(body, bone)
+	end
+	moveBodyBlood(body, player, player, false, headNeck)
+	moveHandHoles(body, player, player, false, headNeck)
+	for _, rec in ipairs(impactRecords) do
+		if rec.scope == "head" then rec.applied[player] = nil end
+	end
+	replayHeadImpacts(player)
 	if IsValid(hands) then
 		-- The Body and player share a model. Split the hand W/H records out of the
 		-- transferred Body data, then regenerate hand E on the arms model.
@@ -469,6 +516,13 @@ local function onGMBHHitEntity(hit)
 	end
 	if not canMap(ent) then return nil end
 	local bone, surf = playerHit(ent, hit)
+	local A = GHMPB and GHMPB.Anatomy
+	local headHit = hit.hg == (HITGROUP_HEAD or 1)
+	if not headHit and bone and A and A.RegionFromHit then
+		local region = A.RegionFromHit(ent, bone, hit.hg or 0)
+		headHit = region == A.HEAD or region == A.NECK
+	end
+	if headHit then return nil end
 	if bone and surf then
 		local handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf)
 		if handEnt then return handEnt, handPos, handDir end
