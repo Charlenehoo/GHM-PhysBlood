@@ -18,8 +18,9 @@
 	  - otherwise -> Body, at the original pos/dir (no positional remap)
 
 	The mappable hand-bone set is owned by FPB. Only Mappable bones are switched
-	between Body and FpbHands by name; IsHandBoneStatic is the wider visual
-	hand region (it can include BodyExclusive bones) and is not a remap promise.
+	between Body and FpbHands by name; IsHandBoneMappable / MappableStatic are
+	the remap promise. Other shrunk Body bones are handled through
+	IsBodyBoneHidden instead of a hand-region name list.
 
 	PhysBlood emits five delegation points:
 	  - ghmpb_hit_entity(hit): returns (ent, pos, dir); the tuple is all-or-nothing
@@ -48,7 +49,7 @@
 	records on the newly visible side.
 
 	FirstPersonBody.FirstPersonActiveChanged migrates blood between the player and
-	the props covered by death, third person, observer mode or Config.Enabled.
+	the props covered by death, third person, observer mode or fpb_disabled.
 	Deactivation moves old Body/Hands data to the player before FPB clears them;
 	activation moves player blood to the new Body/Hands except non-mappable Body
 	hidden bones (head subtree, BodyExclusive and future hide rules), which stay
@@ -221,9 +222,8 @@ local function canMap(ent)
 	if not IsValid(ent) or ent ~= LocalPlayer() or not ent:Alive() then return false end
 	if ent:ShouldDrawLocalPlayer() then return false end
 	local fpb = FirstPersonBody
-	if not (fpb ~= nil and fpb.Config ~= nil and fpb.Config.Enabled == true) then return false end
-	if fpb.IsFirstPersonActive and not fpb:IsFirstPersonActive(ent) then return false end
-	return true
+	if not (fpb and fpb.IsFirstPersonActive) then return false end
+	return fpb:IsFirstPersonActive(ent) == true
 end
 
 local function bodyOf(ent)
@@ -267,13 +267,7 @@ end
 local function mapHandHit(player, hit, bone, surf)
 	local fpb = FirstPersonBody
 	if not (fpb and fpb.GetHands) then return nil end
-	if fpb.IsHandBoneMappable then
-		if not fpb:IsHandBoneMappable(player, bone) then return nil end
-	elseif fpb.IsHandBone then
-		if not fpb:IsHandBone(player, bone) then return nil end
-	else
-		return nil
-	end
+	if not (fpb.IsHandBoneMappable and fpb:IsHandBoneMappable(player, bone)) then return nil end
 	local name = player.GetBoneName and player:GetBoneName(bone)
 	if not name then return nil end
 	local fpbHands = rawHands()
@@ -331,7 +325,6 @@ local function isActiveHandBone(player, bone)
 	local fpb = FirstPersonBody
 	if type(bone) ~= "number" then return false end
 	if fpb and fpb.IsHandBoneMappable then return fpb:IsHandBoneMappable(player, bone) == true end
-	if fpb and fpb.IsHandBone then return fpb:IsHandBone(player, bone) == true end
 	return false
 end
 
