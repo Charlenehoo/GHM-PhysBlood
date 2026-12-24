@@ -858,7 +858,19 @@ function E.PairCode(d) return d.btype + 8 * (d.btypeB or d.btype) end
 
 function E.LookPair(d) return E.PairCode(d) + 64 * math.floor(math.Clamp(G.cv.poollook:GetFloat(), 0, 2) * 10 + 0.5) end
 
+local function IsFiniteVector(v)
+	if not v then return false end
+	return type(v.x) == "number" and v.x == v.x and v.x ~= math.huge and v.x ~= -math.huge
+		and type(v.y) == "number" and v.y == v.y and v.y ~= math.huge and v.y ~= -math.huge
+		and type(v.z) == "number" and v.z == v.z and v.z ~= math.huge and v.z ~= -math.huge
+end
+
 function E.Impact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, bone, extra)
+	-- Invalid bone matrices can produce NaN vectors before a render pass sees them.
+	-- Reject them at the common E domain entry point as defense in depth.
+	if not (pos == nil or IsFiniteVector(pos)) then return false end
+	if not (normal == nil or IsFiniteVector(normal)) then return false end
+	if not (vel == nil or IsFiniteVector(vel)) then return false end
 	if IsValid(ent) and not ent:IsRagdoll() and G.Render and G.Render.Redirect then
 		ent = G.Render.Redirect(ent)
 	end
