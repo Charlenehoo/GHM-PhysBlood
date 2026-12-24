@@ -13,7 +13,8 @@
 	Blood targets the currently visible representation:
 	  - IsHandBoneMappable(player, bone) == true -> fpbHands, with the hit point
 	    and ray direction carried by the hit bone's local frame
-	  - head/neck hits -> Player (FPB hides the Body head subtree)
+	  - IsBodyBoneHidden(player, bone) == true -> Player (the Body bone is
+	    shrunk; this includes head and BodyExclusive arm bones)
 	  - otherwise -> Body, at the original pos/dir (no positional remap)
 
 	The mappable hand-bone set is owned by FPB. Only Mappable bones are switched
@@ -41,18 +42,21 @@
 	wounds/emitters and bullet holes (bone remapped by name) from change.source
 	to change.target, then replays the recorded hand E.Impact calls that are not
 	already on the target. E-domain textures themselves cannot cross models: the
-	old FpbHands domain is dropped, while the Body domain stays on Body.
+	old FpbHands domain is dropped, while the Body domain stays on Body. The same
+	event also moves non-mappable Body-hidden bones between Body and Player when
+	Hands availability changes their visibility, replaying their "hidden" E
+	records on the newly visible side.
 
 	FirstPersonBody.FirstPersonActiveChanged migrates blood between the player and
 	the props covered by death, third person, observer mode or Config.Enabled.
 	Deactivation moves old Body/Hands data to the player before FPB clears them;
-	activation moves player blood to the new Body/Hands except head/neck blood,
-	which stays on Player because the new Body hides that subtree. Head/neck
-	E.Impact calls are recorded separately and replayed on Player, since the
-	Body -> Player domain transfer replaces Player's whole E domain. E.Impact
-	records are kept for the player's current life and cleared on death; surface
-	blood created before recording, or through paths other than E.Impact, is not
-	recoverable.
+	activation moves player blood to the new Body/Hands except non-mappable Body
+	hidden bones (head subtree, BodyExclusive and future hide rules), which stay
+	on Player. Their E.Impact calls are recorded separately as "hidden" and
+	replayed on Player, since the Body -> Player domain transfer replaces
+	Player's whole E domain. E.Impact records are kept for the player's current
+	life and cleared on death; surface blood created before recording, or
+	through paths other than E.Impact, is not recoverable.
 ----------------------------------------------------------------------------]] --
 
 if SERVER then return end
@@ -71,11 +75,22 @@ local function isFiniteVector(v)
 	return isFiniteNumber(v.x) and isFiniteNumber(v.y) and isFiniteNumber(v.z)
 end
 
-local function isHeadNeckBone(ent, bone)
-	local A = GHMPB and GHMPB.Anatomy
-	if type(bone) ~= "number" or not (A and A.RegionFromHit) then return false end
-	local region = A.RegionFromHit(ent, bone, 0)
-	return region == A.HEAD or region == A.NECK
+local function isHandMappableStatic(ent, bone)
+	local fpb = FirstPersonBody
+	if (type(bone) ~= "number" and type(bone) ~= "string") or not (fpb and fpb.IsHandBoneMappableStatic) then return false end
+	return fpb:IsHandBoneMappableStatic(ent, bone) == true
+end
+
+local function isBodyBoneHidden(ent, bone)
+	local fpb = FirstPersonBody
+	if (type(bone) ~= "number" and type(bone) ~= "string") or not (fpb and fpb.IsBodyBoneHidden) then return false end
+	return fpb:IsBodyBoneHidden(ent, bone) == true
+end
+
+local function isBodyBoneHiddenStatic(ent, bone)
+	local fpb = FirstPersonBody
+	if (type(bone) ~= "number" and type(bone) ~= "string") or not (fpb and fpb.IsBodyBoneHiddenStatic) then return false end
+	return fpb:IsBodyBoneHiddenStatic(ent, bone) == true
 end
 
 local function seedType(target, player)
@@ -115,7 +130,8 @@ end
 ---@param target Entity
 ---@param player Player
 ---@param scope string
-local function replayImpacts(target, player, scope)
+---@param boneAllowed (fun(bone: string): boolean)?
+local function replayImpacts(target, player, scope, boneAllowed)
 	local G = GHMPB
 	local U = G and G.U
 	local E = G and G.Entities
@@ -126,7 +142,7 @@ local function replayImpacts(target, player, scope)
 	replayingImpact = true
 	local ok, err = pcall(function()
 		for _, rec in ipairs(impactRecords) do
-			if (rec.scope or "hand") == scope and not rec.applied[target] then
+			if (rec.scope or "hand") == scope and not rec.applied[target] and (not boneAllowed or boneAllowed(rec.bone)) then
 				local bone = target.LookupBone and target:LookupBone(rec.bone)
 				if bone and isFiniteVector(rec.lp) then
 					local wpos, wnrm = U.BoneToWorld(target, bone, rec.lp, rec.ln)
@@ -149,8 +165,8 @@ local function replayHandImpacts(target, player)
 	replayImpacts(target, player, "hand")
 end
 
-local function replayHeadImpacts(player)
-	replayImpacts(player, player, "head")
+local function replayHiddenImpacts(player)
+	replayImpacts(player, player, "hidden")
 end
 
 local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, bone, extra)
@@ -169,10 +185,9 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 		bone = U.NearestBone(ent, pos)
 	end
 	if not bone then return end
-	local isHead = ent == player and isHeadNeckBone(ent, bone)
-	if not isHead then
-		if not (fpb and fpb.IsHandBoneMappableStatic and fpb:IsHandBoneMappableStatic(ent, bone)) then return end
-	end
+	local mappable = isHandMappableStatic(ent, bone)
+	local hidden = not mappable and isBodyBoneHiddenStatic(ent, bone)
+	if not mappable and not hidden then return end
 	local name = ent.GetBoneName and ent:GetBoneName(bone)
 	if not name or name == "__INVALIDBONE__" then return end
 	local lp, ln = U.BoneToLocal(ent, bone, pos, normal)
@@ -182,7 +197,7 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 	if vel and not isFiniteVector(vel) then vel = nil end
 	local rec = {
 		bone = name,
-		scope = isHead and "head" or "hand",
+		scope = mappable and "hand" or "hidden",
 		lp = Vector(lp),
 		ln = ln and Vector(ln) or nil,
 		vel = vel and Vector(vel) or nil,
@@ -464,7 +479,7 @@ local function migrateFpbBlood(player, clearRecords)
 		end
 	end
 	replayHandImpacts(player, player)
-	replayHeadImpacts(player)
+	replayHiddenImpacts(player)
 	-- fpbHands uses the arms model; its E domain is left on the prop after the
 	-- failed E.Transfer. Replayed hand impacts are already in the player's domain.
 	if hands and hands ~= player then clearHandsSource(hands) end
@@ -480,18 +495,19 @@ local function migratePlayerToFpb(player, body, hands)
 		G.Render.Transfer(player, body, true)
 		if hadDomain and not G.Entities.domains[player] then syncImpactsAfterTransfer(player, body) end
 	end
-	-- Player head/neck blood stays on Player: the new Body hides that whole
-	-- subtree. Move it back after the same-model R.Transfer and restore the
-	-- head E impacts that the Player E domain lost in that transfer.
-	local function headNeck(bone)
-		return isHeadNeckBone(body, bone)
+	-- Hidden non-mappable Body bones (head subtree, BodyExclusive and future
+	-- hide rules) stay on Player. Mappable hidden hand bones are split to
+	-- Hands below; move only the hidden non-mappable data back after the
+	-- same-model R.Transfer.
+	local function hiddenNotMappable(bone)
+		return isBodyBoneHidden(body, bone) and not isHandMappableStatic(body, bone)
 	end
-	moveBodyBlood(body, player, player, false, headNeck)
-	moveHandHoles(body, player, player, false, headNeck)
+	moveBodyBlood(body, player, player, false, hiddenNotMappable)
+	moveHandHoles(body, player, player, false, hiddenNotMappable)
 	for _, rec in ipairs(impactRecords) do
-		if rec.scope == "head" then rec.applied[player] = nil end
+		if rec.scope == "hidden" then rec.applied[player] = nil end
 	end
-	replayHeadImpacts(player)
+	replayHiddenImpacts(player)
 	if IsValid(hands) then
 		-- The Body and player share a model. Split the hand W/H records out of the
 		-- transferred Body data, then regenerate hand E on the arms model.
@@ -516,17 +532,11 @@ local function onGMBHHitEntity(hit)
 	end
 	if not canMap(ent) then return nil end
 	local bone, surf = playerHit(ent, hit)
-	local A = GHMPB and GHMPB.Anatomy
-	local headHit = hit.hg == (HITGROUP_HEAD or 1)
-	if not headHit and bone and A and A.RegionFromHit then
-		local region = A.RegionFromHit(ent, bone, hit.hg or 0)
-		headHit = region == A.HEAD or region == A.NECK
-	end
-	if headHit then return nil end
 	if bone and surf then
 		local handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf)
 		if handEnt then return handEnt, handPos, handDir end
 	end
+	if bone and isBodyBoneHidden(ent, bone) then return nil end
 	local body = bodyOf(ent)
 	if not IsValid(body) then return nil end
 	if not seedType(body, ent) then return nil end
@@ -571,17 +581,44 @@ hook.Add("ghmpb_history_body", "ghmpb_fpb", onGMBHHistoryBody)
 local function onFPBHandBoneVisibilityChanged(player, change)
 	if not IsValid(player) or player ~= LocalPlayer() or not change then return end
 	local source, target = change.source, change.target
-	if not IsValid(source) or not IsValid(target) or source == target then return end
+	if not IsValid(target) or (IsValid(source) and source == target) then return end
 	-- Leaving a vehicle: target is the new FpbHands, so only hand-bone entries
 	-- in the Body are moved. Entering a vehicle: source is the old FpbHands and
 	-- everything on it belongs to the hand representation.
 	local targetIsHands = change.hands ~= nil and target == change.hands
-	moveBodyBlood(source, target, player, targetIsHands)
-	moveHandHoles(source, target, player, targetIsHands)
-	replayHandImpacts(target, player)
+	local hasSource = IsValid(source)
+	if hasSource then
+		moveBodyBlood(source, target, player, targetIsHands)
+		moveHandHoles(source, target, player, targetIsHands)
+		replayHandImpacts(target, player)
+	end
+	if targetIsHands then
+		-- Body bones that just became shrunk and are not mappable (BodyExclusive
+		-- etc.) keep their effects on Player while hidden.
+		if hasSource then
+			local function hiddenNotMappable(bone)
+				return isBodyBoneHidden(source, bone) and not isHandMappableStatic(source, bone)
+			end
+			moveBodyBlood(source, player, player, false, hiddenNotMappable)
+			moveHandHoles(source, player, player, false, hiddenNotMappable)
+		end
+		replayHiddenImpacts(player)
+	else
+		-- Non-mappable hidden bones that just became visible on Body (vehicle
+		-- entry / Hands becoming unavailable) take their effects back from Player.
+		local function visibleNotMappable(bone)
+			return isBodyBoneHiddenStatic(player, bone) and not isHandMappableStatic(player, bone) and
+				not isBodyBoneHidden(target, bone)
+		end
+		moveBodyBlood(player, target, player, false, visibleNotMappable)
+		moveHandHoles(player, target, player, false, visibleNotMappable)
+		replayImpacts(target, player, "hidden", function(bone)
+			return not isBodyBoneHidden(target, bone)
+		end)
+	end
 	-- The old FpbHands is about to be cleared by FPB; drop leftovers and its
 	-- untransferable E domain now.
-	if change.previousHands ~= nil and source == change.previousHands then clearHandsSource(source) end
+	if hasSource and change.previousHands ~= nil and source == change.previousHands then clearHandsSource(source) end
 end
 
 hook.Add("FirstPersonBody.HandBoneVisibilityChanged", "ghmpb_fpb", onFPBHandBoneVisibilityChanged)
