@@ -21,10 +21,13 @@ V.KINDS = {
 	drop = { "drop01", "drop02", "drop03", "drop04" },
 }
 
-local cvOn = CreateClientConVar("ghmpb_vat", "1", true, false, "GHM PhysBlood: 3D fluid-simulated blood meshes (VAT particles, bursts, streams, drips and droplets)", 0, 1)
-local cvSize = CreateClientConVar("ghmpb_vat_size", "1", true, false, "GHM PhysBlood: size of the VAT blood bursts", 0.25, 3)
+local cvOn = CreateClientConVar("ghmpb_vat", "1", true, false,
+	"GHM PhysBlood: 3D fluid-simulated blood meshes (VAT particles, bursts, streams, drips and droplets)", 0, 1)
+local cvSize = CreateClientConVar("ghmpb_vat_size", "1", true, false, "GHM PhysBlood: size of the VAT blood bursts", 0.25,
+	3)
 V.cvSize = cvSize
-local cvMax = CreateClientConVar("ghmpb_vat_max", "28", true, false, "GHM PhysBlood: VAT blood bursts on screen at once", 1, 80)
+local cvMax = CreateClientConVar("ghmpb_vat_max", "28", true, false, "GHM PhysBlood: VAT blood bursts on screen at once",
+	1, 80)
 -- (1.26.8) the quality setting, the frame rate and the size of the fight decide how many (cl_governor.lua V.Detail)
 local function Detail()
 	if G.Gov and G.Gov.Detail then return G.Gov.Detail() end
@@ -34,7 +37,8 @@ V.Detail = Detail
 V.cvOn, V.cvSize, V.cvMax = cvOn, cvSize, cvMax
 -- (1.26.6) 3D mesh droplets and drips are their own setting. (1.26.7) On by default again, as in 1.26.2 (the testers liked
 -- its look: every flying drop, drip and stream a deforming 3D fluid mesh); 0 = drawn by the blood shader
-local cvDrops = CreateClientConVar("ghmpb_vat_drops", "1", true, false, "GHM PhysBlood: draw flying drops and hanging drips as 3D VAT meshes (0 = drawn by the blood shader)", 0, 1)
+local cvDrops = CreateClientConVar("ghmpb_vat_drops", "1", true, false,
+	"GHM PhysBlood: draw flying drops and hanging drips as 3D VAT meshes (0 = drawn by the blood shader)", 0, 1)
 V.cvDrops = cvDrops
 if G.migrate1267 and not cvDrops:GetBool() then cvDrops:SetString("1") end
 -- (1.26.6) default burst colours: GHM's. (1.26.10c) GHM: "each particle is matching the color of the blood emitted" - the
@@ -46,15 +50,18 @@ V.OLD_TYPE = { [0] = { 0.27, 0 }, { 1, -0.63 }, { 0.28, 0.16 }, { 1.05, -0.21 },
 V.DEF_BRIGHT = "1"
 V.DEF_TYPE = {}
 for bt = 0, 7 do V.DEF_TYPE[bt] = { "1", "0" } end
-local cvBright = CreateClientConVar("ghmpb_vat_bright", V.DEF_BRIGHT, true, false, "GHM PhysBlood: brightness of the VAT blood bursts (1 = the colour of the blood)", 0.1, 4)
+local cvBright = CreateClientConVar("ghmpb_vat_bright", V.DEF_BRIGHT, true, false,
+	"GHM PhysBlood: brightness of the VAT blood bursts (1 = the colour of the blood)", 0.1, 4)
 V.cvBright = cvBright
 V.TYPES = { [0] = "red", "yellow", "green", "zombie", "synth", "robot", "blue", "purple" }
 V.cvType = {}
 for bt = 0, 7 do
 	local n = V.TYPES[bt]
 	V.cvType[bt] = {
-		bright = CreateClientConVar("ghmpb_vat_" .. n .. "_bright", V.DEF_TYPE[bt][1], true, false, "GHM PhysBlood: brightness of " .. n .. " VAT blood bursts", 0.1, 4),
-		hue = CreateClientConVar("ghmpb_vat_" .. n .. "_hue", V.DEF_TYPE[bt][2], true, false, "GHM PhysBlood: hue of " .. n .. " VAT blood bursts (-1..1 = -40..+40 degrees)", -1, 1),
+		bright = CreateClientConVar("ghmpb_vat_" .. n .. "_bright", V.DEF_TYPE[bt][1], true, false,
+			"GHM PhysBlood: brightness of " .. n .. " VAT blood bursts", 0.1, 4),
+		hue = CreateClientConVar("ghmpb_vat_" .. n .. "_hue", V.DEF_TYPE[bt][2], true, false,
+			"GHM PhysBlood: hue of " .. n .. " VAT blood bursts (-1..1 = -40..+40 degrees)", -1, 1),
 	}
 end
 -- (1.26.6) players still on the old defaults get the new ones: the burst colours, and 28 bursts on screen instead of the
@@ -67,10 +74,16 @@ end
 do
 	local function Near(cv, v) return math.abs(cv:GetFloat() - v) < 1e-3 end
 	local old = Near(cvBright, V.OLD_BRIGHT)
-	for bt = 0, 5 do old = old and Near(V.cvType[bt].bright, V.OLD_TYPE[bt][1]) and Near(V.cvType[bt].hue, V.OLD_TYPE[bt][2]) end
+	for bt = 0, 5 do
+		old = old and Near(V.cvType[bt].bright, V.OLD_TYPE[bt][1]) and
+			Near(V.cvType[bt].hue, V.OLD_TYPE[bt][2])
+	end
 	if old then
 		cvBright:SetString(V.DEF_BRIGHT)
-		for bt = 0, 7 do V.cvType[bt].bright:SetString(V.DEF_TYPE[bt][1]) V.cvType[bt].hue:SetString(V.DEF_TYPE[bt][2]) end
+		for bt = 0, 7 do
+			V.cvType[bt].bright:SetString(V.DEF_TYPE[bt][1])
+			V.cvType[bt].hue:SetString(V.DEF_TYPE[bt][2])
+		end
 		V.migratedColours = true
 	end
 end
@@ -88,9 +101,13 @@ function V.Installed()
 	end
 	return installed
 end
+
 function V.On() return cvOn:GetBool() and G.cv.enable:GetBool() and V.Installed() end
 
-local function U16(s, i) local a, b = string.byte(s, i, i + 1) return a + b * 256 end
+local function U16(s, i)
+	local a, b = string.byte(s, i, i + 1)
+	return a + b * 256
+end
 local function F32(s, i)
 	local b1, b2, b3, b4 = string.byte(s, i, i + 3)
 	local sign = b4 >= 128 and -1 or 1
@@ -171,13 +188,30 @@ local function HueShift(r, g, b, deg)
 	local x = c * (1 - math.abs((h / 60) % 2 - 1))
 	local m = v - c
 	local rr, gg, bb
-	if h < 60 then rr, gg, bb = c, x, 0 elseif h < 120 then rr, gg, bb = x, c, 0 elseif h < 180 then rr, gg, bb = 0, c, x
-	elseif h < 240 then rr, gg, bb = 0, x, c elseif h < 300 then rr, gg, bb = x, 0, c else rr, gg, bb = c, 0, x end
+	if h < 60 then
+		rr, gg, bb = c, x, 0
+	elseif h < 120 then
+		rr, gg, bb = x, c, 0
+	elseif h < 180 then
+		rr, gg, bb = 0, c, x
+	elseif h < 240 then
+		rr, gg, bb = 0, x, c
+	elseif h < 300 then
+		rr, gg, bb = x, 0, c
+	else
+		rr, gg, bb = c, 0, x
+	end
 	return (rr + m) * 255, (gg + m) * 255, (bb + m) * 255
 end
 V.HueShift = HueShift
-local function lin(c) c = c / 255 return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4 end
-local function srgb(c) c = math.Clamp(c, 0, 1) return (c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055) * 255 end
+local function lin(c)
+	c = c / 255
+	return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4
+end
+local function srgb(c)
+	c = math.Clamp(c, 0, 1)
+	return (c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055) * 255
+end
 
 -- the colour ($color2, linear) of blood chord mm thick: what the drop shader gives that blood (U.FluidAlbedo) times the
 -- ratio of its light to the light these materials get (ApplyLight: 0.75 / 0.65 of it), then the burst settings.
@@ -210,6 +244,7 @@ function V.Colour(bt, chord)
 	local k = (c and c.bright:GetFloat() or 1) * cvBright:GetFloat()
 	return r * k, g * k, b * k
 end
+
 function V.PreviewColour(bt)
 	local r, g, b = V.Colour(bt)
 	return Color(srgb(r * 2.2), srgb(g * 2.2), srgb(b * 2.2))
@@ -316,8 +351,13 @@ local function EmitFrameVerts(p, q, idx, nt)
 		vn:SetUnpacked(nx, ny, nz)
 		vt:SetUnpacked(tx, ty, tz)
 		vb:SetUnpacked(bx, by, bz)
-		mPos(vp) mNrm(vn) mTC(0, px * 0.18 + py * 0.11, pz * 0.18 - py * 0.11)
-		if mTS then mTS(vt) mTT(vb) end
+		mPos(vp)
+		mNrm(vn)
+		mTC(0, px * 0.18 + py * 0.11, pz * 0.18 - py * 0.11)
+		if mTS then
+			mTS(vt)
+			mTT(vb)
+		end
 		if mUD then mUD(tx, ty, tz, 1) end
 		mAdv()
 	end
@@ -344,8 +384,15 @@ local function BuildFrame(h, fr)
 		local nx, ny, nz = q[v + 1], q[v + 2], q[v + 3]
 		local tx, ty, tz = tanBuf[v + 1], tanBuf[v + 2], tanBuf[v + 3]
 		local bx, by, bz = binBuf[v + 1], binBuf[v + 2], binBuf[v + 3]
-		verts[j] = { pos = Vector(px, py, pz), normal = Vector(nx, ny, nz), u = px * 0.18 + py * 0.11, v = pz * 0.18 - py * 0.11,
-			tangent = Vector(tx, ty, tz), binormal = Vector(bx, by, bz), userdata = { tx, ty, tz, 1 } }
+		verts[j] = {
+			pos = Vector(px, py, pz),
+			normal = Vector(nx, ny, nz),
+			u = px * 0.18 + py * 0.11,
+			v = pz * 0.18 - py * 0.11,
+			tangent = Vector(tx, ty, tz),
+			binormal = Vector(bx, by, bz),
+			userdata = { tx, ty, tz, 1 }
+		}
 	end
 	m:BuildFromTriangles(verts)
 	return m
@@ -359,11 +406,19 @@ function V.Load(name)
 	local path = V.DIR .. name .. ".dat"
 	if not file.Exists(path, "GAME") then return e end
 	local f = file.Open(path, "rb", "GAME")
-	if not f then e.state = "failed" return e end
+	if not f then
+		e.state = "failed"
+		return e
+	end
 	local s = f:Read(f:Size())
 	f:Close()
 	local data, err = V.ParseHeader(s)
-	if not data then e.state = "failed" V.stats.loadErrors = V.stats.loadErrors + 1 e.err = tostring(err) return e end
+	if not data then
+		e.state = "failed"
+		V.stats.loadErrors = V.stats.loadErrors + 1
+		e.err = tostring(err)
+		return e
+	end
 	e.h, e.fps, e.frames, e.bmin, e.bmax = data, data.fps, data.frames, data.bmin, data.bmax
 	e.radius = math.max(math.abs(data.bmin[1]), math.abs(data.bmax[1]), math.abs(data.bmin[2]), math.abs(data.bmax[2]),
 		math.abs(data.bmin[3]), math.abs(data.bmax[3]))
@@ -385,7 +440,10 @@ local function Order()
 	for k = 1, maxN do
 		for _, kind in ipairs({ "back", "fwd", "crown", "jet", "blunt", "heavy", "spray", "drip", "drop" }) do
 			local n = V.KINDS[kind] and V.KINDS[kind][k]
-			if n and not seen[n] then seen[n] = true order[#order + 1] = n end
+			if n and not seen[n] then
+				seen[n] = true
+				order[#order + 1] = n
+			end
 		end
 	end
 	return order
@@ -405,7 +463,12 @@ function V.Step(budget, maxFrames)
 			while e.built < #e.frames do
 				local i = e.built + 1
 				local ok, m = pcall(BuildFrame, e.h, e.frames[i])
-				if not ok then e.state = "failed" e.err = tostring(m) V.stats.loadErrors = V.stats.loadErrors + 1 break end
+				if not ok then
+					e.state = "failed"
+					e.err = tostring(m)
+					V.stats.loadErrors = V.stats.loadErrors + 1
+					break
+				end
 				e.meshes[i] = m
 				e.built = i
 				builtNow = builtNow + 1
@@ -450,8 +513,10 @@ local function ApplyLight(it, posOverride)
 	local r, g, b = lt.r, lt.g, lt.b
 	for axis = 1, 3 do
 		local k = (axis - 1) * 2
-		render.SetModelLighting(k, math.max(r[1] + r[axis + 1], 0) * 0.75, math.max(g[1] + g[axis + 1], 0) * 0.75, math.max(b[1] + b[axis + 1], 0) * 0.75)
-		render.SetModelLighting(k + 1, math.max(r[1] - r[axis + 1], 0) * 0.75, math.max(g[1] - g[axis + 1], 0) * 0.75, math.max(b[1] - b[axis + 1], 0) * 0.75)
+		render.SetModelLighting(k, math.max(r[1] + r[axis + 1], 0) * 0.75, math.max(g[1] + g[axis + 1], 0) * 0.75,
+			math.max(b[1] + b[axis + 1], 0) * 0.75)
+		render.SetModelLighting(k + 1, math.max(r[1] - r[axis + 1], 0) * 0.75, math.max(g[1] - g[axis + 1], 0) * 0.75,
+			math.max(b[1] - b[axis + 1], 0) * 0.75)
 	end
 	local L = keyLight[1]
 	L.color = lt.col * 0.65
@@ -466,7 +531,10 @@ V.ApplyLight = ApplyLight
 -- stay
 function V.Spawn(kind, pos, dir, size, speed, btype, ent, bone)
 	if not V.On() or not pos or not dir then return nil end
-	if V.mute and kind ~= "jet" and kind ~= "drip" and kind ~= "drop" then V.stats.muted = (V.stats.muted or 0) + 1 return nil end
+	if V.mute and kind ~= "jet" and kind ~= "drip" and kind ~= "drop" then
+		V.stats.muted = (V.stats.muted or 0) + 1
+		return nil
+	end
 	local list = V.KINDS[kind]
 	if not list then return nil end
 	local eye = EyePos()
@@ -474,19 +542,36 @@ function V.Spawn(kind, pos, dir, size, speed, btype, ent, bone)
 	-- splash crowns where blood lands nearer still
 	local detail = Detail()
 	local far = (kind == "crown" and 1400 or 2500) * (0.45 + 0.55 * detail)
-	if pos:DistToSqr(eye) > far * far then V.stats.skipped = V.stats.skipped + 1 return nil end
+	if pos:DistToSqr(eye) > far * far then
+		V.stats.skipped = V.stats.skipped + 1
+		return nil
+	end
 	local ready = {}
 	for _, n in ipairs(list) do if V.Ready(n) then ready[#ready + 1] = n end end
-	if #ready == 0 then V.stats.skipped = V.stats.skipped + 1 return nil end
+	if #ready == 0 then
+		V.stats.skipped = V.stats.skipped + 1
+		return nil
+	end
 	local e = V.effects[ready[math.random(1, #ready)]]
 	local s = math.Clamp((size or 1) * cvSize:GetFloat(), 0.04, 6)
-	if not U.InViewPos(pos, e.radius * s) then V.stats.skipped = V.stats.skipped + 1 return nil end
+	if not U.InViewPos(pos, e.radius * s) then
+		V.stats.skipped = V.stats.skipped + 1
+		return nil
+	end
 	local d = dir:GetNormalized()
 	local roll = math.random() * 360
 	local ang = d:Angle()
 	ang:RotateAroundAxis(d, roll)
-	local inst = { e = e, t0 = CurTime(), pos = Vector(pos), ang = ang, roll = roll, s = s, speed = math.Clamp(speed or 1, 0.2, 8),
-		btype = btype or 0 }
+	local inst = {
+		e = e,
+		t0 = CurTime(),
+		pos = Vector(pos),
+		ang = ang,
+		roll = roll,
+		s = s,
+		speed = math.Clamp(speed or 1, 0.2, 8),
+		btype = btype or 0
+	}
 	if IsValid(ent) and U.BoneToLocal then
 		bone = bone or (U.NearestBone and U.NearestBone(ent, pos))
 		local lpos, ldir = U.BoneToLocal(ent, bone, pos, d)
@@ -589,29 +674,40 @@ function V.Drops3DBudget()
 	if isnumber(gcap) then return math.max(0, math.min(base, math.floor(gcap))) end
 	return base
 end
+
 function V.Drops3DDist() return V.DROP3D_DIST * (0.5 + 0.5 * Detail()) end
 
 function V.DropsReady()
-	return V.On() and cvDrops:GetBool() and V.Ready("drop01") and V.Ready("drop02") and V.Ready("drop03") and V.Ready("drop04") and V.Ready("drip01")
+	return V.On() and cvDrops:GetBool() and V.Ready("drop01") and V.Ready("drop02") and V.Ready("drop03") and
+		V.Ready("drop04") and V.Ready("drip01")
 end
 
 function V.DrawDrops3D(n, BX, BY, BZ, BVX, BVY, BVZ, BR, BS, BT, BO, trailK, idx3)
 	if not V.DropsReady() then return false end
 	local limit = idx3 and n or min(n, V.Drops3DBudget())
-	if limit <= 0 then V.stats.drops3d = 0 return true end
+	if limit <= 0 then
+		V.stats.drops3d = 0
+		return true
+	end
 	local now = CurTime()
 	local MM = G.MM_TO_UNITS
 	local sizeMul = cvSize:GetFloat()
 	local eye = EyePos()
 	local fwd = EyeAngles():Forward()
 	local dripE = V.effects["drip01"]
-	dropE[1], dropE[2], dropE[3], dropE[4] = V.effects["drop01"], V.effects["drop02"], V.effects["drop03"], V.effects["drop04"]
+	dropE[1], dropE[2], dropE[3], dropE[4] = V.effects["drop01"], V.effects["drop02"], V.effects["drop03"],
+		V.effects["drop04"]
 	local stride = n > limit and (n / limit) or 1
 	local nActive = 0
 	local idx = 1
 	for c = 1, limit do
 		local k
-		if idx3 then k = idx3[c] else k = floor(idx) idx = idx + stride end
+		if idx3 then
+			k = idx3[c]
+		else
+			k = floor(idx)
+			idx = idx + stride
+		end
 		local bt = BT[k] or 0
 		if bt < 0 or bt > 7 then bt = 0 end
 		local cls = ChordClass(2 * (BR[k] or 0.6))
@@ -666,10 +762,15 @@ function V.DrawDrops3D(n, BX, BY, BZ, BVX, BVY, BVZ, BR, BS, BT, BO, trailK, idx
 				else
 					local sp = math.sqrt(vx * vx + vy * vy + vz * vz)
 					local kindIdx
-					if st > 1.55 or sp > 260 then kindIdx = 4
-					elseif sp > 160 then kindIdx = 3
-					elseif rmm > 1.3 then kindIdx = 2
-					else kindIdx = 1 end
+					if st > 1.55 or sp > 260 then
+						kindIdx = 4
+					elseif sp > 160 then
+						kindIdx = 3
+					elseif rmm > 1.3 then
+						kindIdx = 2
+					else
+						kindIdx = 1
+					end
 					local e = dropE[kindIdx] or dropE[1]
 					if e and e.state == "ready" then
 						local nf = #e.frames
@@ -707,7 +808,10 @@ function V.DrawDrops3D(n, BX, BY, BZ, BVX, BVY, BVZ, BR, BS, BT, BO, trailK, idx
 	render.SetLocalModelLights()
 	render.SuppressEngineLighting(false)
 	V.stats.drops3d = drawn
-	if not ok then ErrorNoHalt("[GHMPB] vat drops3d: " .. tostring(err) .. "\n") return false end
+	if not ok then
+		ErrorNoHalt("[GHMPB] vat drops3d: " .. tostring(err) .. "\n")
+		return false
+	end
 	return true
 end
 
@@ -718,34 +822,43 @@ function V.OnEntry(pos, nrm, dir, S, btype, ent, bone)
 	local d = (nrm * 0.45 - dir * 0.55)
 	V.Spawn("back", pos + nrm * 0.3, d, 0.34 + 0.18 * math.min(S, 2.5), 2.35, btype, ent, bone)
 end
+
 function V.OnExit(pos, nrm, dir, S, btype, ent, bone)
 	V.Spawn("fwd", pos + nrm * 0.3, dir * 0.85 + nrm * 0.15, 0.48 + 0.22 * math.min(S, 2.5), 2.15, btype, ent, bone)
 end
+
 function V.OnBlunt(pos, nrm, dir, S, btype, ent, bone)
 	V.Spawn("blunt", pos + nrm * 0.3, nrm * 0.7 - dir * 0.3, 0.45 + 0.25 * math.min(S, 2), 2.0, btype, ent, bone)
 end
+
 function V.OnBlast(pos, dir, S, btype, ent, bone)
 	local d = (dir and dir:LengthSqr() > 0.01) and dir:GetNormalized() or Vector(0, 0, 1)
 	V.Spawn("heavy", pos, d, 0.9 + 0.35 * math.min(S, 2.5), 1.9, btype, ent, bone)
-	V.Spawn("fwd", pos + d * 4, (d + Vector(0, 0, 0.35)):GetNormalized(), 0.75 + 0.28 * math.min(S, 2.5), 2.1, btype, ent, bone)
+	V.Spawn("fwd", pos + d * 4, (d + Vector(0, 0, 0.35)):GetNormalized(), 0.75 + 0.28 * math.min(S, 2.5), 2.1, btype, ent,
+		bone)
 	V.Spawn("spray", pos + d * 2, d, 0.85 + 0.3 * math.min(S, 2.5), 1.85, btype, ent, bone)
 end
+
 function V.OnJet(e, pos, dir, jet, btype, ent, bone)
 	local now = CurTime()
 	if (e.vatT or 0) > now then return end
 	e.vatT = now + 0.42
 	V.Spawn("jet", pos, dir, math.Clamp(jet / 240, 0.35, 1.05), 1.95, btype, ent, bone or e.bone)
 end
+
 function V.OnSpray(pos, dir, amount, btype, ent, bone)
 	if not V.On() or (amount or 0) <= 0.08 then return false end
 	local d = (dir and dir:LengthSqr() > 0.01) and dir:GetNormalized() or Vector(0, 0, 1)
-	local inst = V.Spawn("spray", pos, d, math.Clamp(0.32 + 0.35 * math.min(amount, 2.5), 0.28, 1.4), U.RandRange(1.65, 2.25), btype, ent, bone)
+	local inst = V.Spawn("spray", pos, d, math.Clamp(0.32 + 0.35 * math.min(amount, 2.5), 0.28, 1.4),
+		U.RandRange(1.65, 2.25), btype, ent, bone)
 	return inst ~= nil
 end
+
 function V.OnDrip(pos, vel, rmm, btype, ent, bone)
 	if not V.On() or not cvDrops:GetBool() then return end
 	V.Spawn("drip", pos, Vector(0, 0, -1), math.Clamp((rmm or 1.5) * 0.14, 0.12, 0.45), 1.75, btype, ent, bone)
 end
+
 V.CROWNS = false
 function V.OnDropLand(pos, n, rmm, speed, btype)
 	-- (1.26.8) no splash crowns where blood lands any more (GHM: the "water ripple" after a headshot, big and small)
@@ -761,7 +874,9 @@ function V.OnDropLand(pos, n, rmm, speed, btype)
 	if (crownCells[k] or 0) > now then return end
 	crownCells[k] = now + 0.65 / math.min(math.max(amt, 1), 2)
 	lastCrown = now
-	V.Spawn("crown", pos + n * 0.05, n, math.Clamp(rmm / 2.2, 0.42, 1.65) * math.Clamp(speed / 360, 0.68, 1.35) * math.Clamp(0.75 + 0.25 * amt, 0.75, 1.5), 1.85, btype)
+	V.Spawn("crown", pos + n * 0.05, n,
+		math.Clamp(rmm / 2.2, 0.42, 1.65) * math.Clamp(speed / 360, 0.68, 1.35) *
+		math.Clamp(0.75 + 0.25 * amt, 0.75, 1.5), 1.85, btype)
 end
 
 hook.Add("Think", "ghmpb_vat", function()
@@ -800,6 +915,7 @@ function V.DrawPass()
 		if V.errors < 20 then ErrorNoHalt("[GHMPB] vat: " .. tostring(err) .. "\n") end
 	end
 end
+
 hook.Add("PostDrawOpaqueRenderables", "ghmpb_vat", function(depth, sky, sky3d)
 	if not G.ScenePass(depth, sky, sky3d) or #V.inst == 0 then return end
 	if render.GetRenderTarget() ~= nil then return end
@@ -811,18 +927,26 @@ concommand.Add("ghmpb_vat_info", function()
 	local ready, total, frames = 0, 0, 0
 	for _, e in pairs(V.effects) do
 		total = total + 1
-		if e.state == "ready" then ready = ready + 1 frames = frames + #e.frames end
+		if e.state == "ready" then
+			ready = ready + 1
+			frames = frames + #e.frames
+		end
 	end
-	MsgN(string.format("[GHMPB] VAT bursts: %s, data %s | effects ready %d of %d (%d frames) | playing %d | 3D drops %d | spawned %d, skipped %d, load errors %d",
-		cvOn:GetBool() and "on" or "off", V.Installed() and "installed" or "not installed", ready, total, frames, #V.inst,
+	MsgN(string.format(
+		"[GHMPB] VAT bursts: %s, data %s | effects ready %d of %d (%d frames) | playing %d | 3D drops %d | spawned %d, skipped %d, load errors %d",
+		cvOn:GetBool() and "on" or "off", V.Installed() and "installed" or "not installed", ready, total, frames, #V
+		.inst,
 		V.stats.drops3d or 0, V.stats.spawned, V.stats.skipped, V.stats.loadErrors))
 	for n, e in pairs(V.effects) do if e.err then MsgN("    " .. n .. ": " .. e.err) end end
 end, nil, "GHM PhysBlood: the VAT blood bursts")
 
 concommand.Add("ghmpb_vat_test", function(ply, _, args)
-	local tr = LocalPlayer():GetEyeTrace()
-	local kind = args[1] or "back"
-	local pos = tr.HitPos + tr.HitNormal * 2
-	local inst = V.Spawn(kind, pos, kind == "crown" and tr.HitNormal or (tr.HitNormal + Vector(0, 0, 0.3)), tonumber(args[2]) or 1, tonumber(args[3]) or 1, 0)
-	MsgN("[GHMPB] vat test " .. kind .. ": " .. (inst and ("playing " .. inst.e.name) or "nothing ready (ghmpb_vat_info)"))
-end, nil, "GHM PhysBlood: play a VAT burst where you look (kind: back, fwd, heavy, blunt, jet, crown, spray, drip, drop; size; speed)")
+		local tr = LocalPlayer():GetEyeTrace()
+		local kind = args[1] or "back"
+		local pos = tr.HitPos + tr.HitNormal * 2
+		local inst = V.Spawn(kind, pos, kind == "crown" and tr.HitNormal or (tr.HitNormal + Vector(0, 0, 0.3)),
+			tonumber(args[2]) or 1, tonumber(args[3]) or 1, 0)
+		MsgN("[GHMPB] vat test " ..
+			kind .. ": " .. (inst and ("playing " .. inst.e.name) or "nothing ready (ghmpb_vat_info)"))
+	end, nil,
+	"GHM PhysBlood: play a VAT burst where you look (kind: back, fwd, heavy, blunt, jet, crown, spray, drip, drop; size; speed)")

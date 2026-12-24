@@ -7,8 +7,10 @@ function U.RandRange(a, b) return a + (b - a) * rand() end
 
 function U.ConeDir(dir, half)
 	local up = math.abs(dir.z) < 0.9 and Vector(0, 0, 1) or Vector(1, 0, 0)
-	local r = dir:Cross(up) r:Normalize()
-	local u = r:Cross(dir) u:Normalize()
+	local r = dir:Cross(up)
+	r:Normalize()
+	local u = r:Cross(dir)
+	u:Normalize()
 	local cosT = 1 - rand() * (1 - math.cos(half))
 	local sinT = math.sqrt(math.max(0, 1 - cosT * cosT))
 	local phi = rand() * math.pi * 2
@@ -132,7 +134,8 @@ function U.RefNearestBone(ent, pos)
 				if m then
 					local mins, maxs = ent:GetHitBoxBounds(hb, set)
 					local lp = WorldToLocal(pos, angle_zero, m:GetTranslation(), m:GetAngles())
-					local c = Vector(math.Clamp(lp.x, mins.x, maxs.x), math.Clamp(lp.y, mins.y, maxs.y), math.Clamp(lp.z, mins.z, maxs.z))
+					local c = Vector(math.Clamp(lp.x, mins.x, maxs.x), math.Clamp(lp.y, mins.y, maxs.y),
+						math.Clamp(lp.z, mins.z, maxs.z))
 					local d = c:DistToSqr(lp) + 0.02 * ((mins + maxs) * 0.5):DistToSqr(lp)
 					if d < bd then best, bd = bone, d end
 				end
@@ -203,8 +206,10 @@ end
 
 function U.EntitySurface(ent, pos, dir)
 	local tr = util.TraceLine({
-		start = pos - dir * 24, endpos = pos + dir * 12,
-		filter = function(e) return e == ent end, mask = MASK_SHOT,
+		start = pos - dir * 24,
+		endpos = pos + dir * 12,
+		filter = function(e) return e == ent end,
+		mask = MASK_SHOT,
 		ignoreworld = true,
 	})
 	if tr.Hit and tr.Entity == ent then return tr.HitPos, tr.HitNormal, U.TraceBone(ent, tr) end
@@ -282,7 +287,12 @@ function U.RefTraceCorpses(start, endpos, ignore)
 		SyncCorpsesNative(list)
 		local ignoreIdx = -1
 		if ignore ~= nil then
-			for i = 1, nList do if list[i] == ignore then ignoreIdx = i break end end
+			for i = 1, nList do
+				if list[i] == ignore then
+					ignoreIdx = i
+					break
+				end
+			end
 		end
 		local hits = N.CorpseQuery(start.x, start.y, start.z, endpos.x, endpos.y, endpos.z, ignoreIdx, corpseCand)
 		if not hits or hits == 0 then return nil end
@@ -365,6 +375,7 @@ function U.ClearModelMeshCache()
 	modelMeshCache = {}
 	modelMeshOrder = {}
 end
+
 hook.Add("PostCleanupMap", "ghmpb_mdlmeshcache", U.ClearModelMeshCache)
 
 local SNAP_PER_BONE = 240
@@ -375,7 +386,12 @@ local function BuildBoneVerts(mdl)
 	for _, m in ipairs(meshes) do
 		local mat = string.lower(m.material or "")
 		local skip = false
-		for _, s in ipairs(SNAP_SKIP) do if string.find(mat, s, 1, true) then skip = true break end end
+		for _, s in ipairs(SNAP_SKIP) do
+			if string.find(mat, s, 1, true) then
+				skip = true
+				break
+			end
+		end
 		if not skip then
 			local verts = m.verticies
 			if verts and #verts > 0 then
@@ -433,9 +449,13 @@ local function BuildBoneVerts(mdl)
 					local ln = (M * (v.pos + v.normal)) - lp
 					ln:Normalize()
 					local list = c[wb]
-					if not list then list = {} c[wb] = list end
+					if not list then
+						list = {}
+						c[wb] = list
+					end
 					list[#list + 1] = { lp, ln }
-					sum = sum + lp:Length() n = n + 1
+					sum = sum + lp:Length()
+					n = n + 1
 				end
 			end
 		end
@@ -459,7 +479,14 @@ function U.Thin(list, cap)
 	local function key(p, n, h)
 		local ax, ay, az = math.abs(n.x), math.abs(n.y), math.abs(n.z)
 		local f
-		if ax >= ay and ax >= az then f = n.x >= 0 and 0 or 1 elseif ay >= az then f = n.y >= 0 and 2 or 3 else f = n.z >= 0 and 4 or 5 end
+		if ax >= ay and ax >= az then
+			f = n.x >= 0 and 0 or 1
+		elseif ay >= az then
+			f = n.y >= 0 and 2 or 3
+		else
+			f = n.z >=
+				0 and 4 or 5
+		end
 		return ((math.floor(p.x / h) * 4096 + math.floor(p.y / h)) * 4096 + math.floor(p.z / h)) * 8 + f
 	end
 	local h = 0.6
@@ -502,6 +529,7 @@ function U.QueueMesh(ent)
 	if not mdl or U.meshCache[mdl] ~= nil or U.meshQueue[mdl] then return end
 	U.meshQueue[mdl] = ent
 end
+
 function U.ProcessMeshQueue()
 	local mdl, ent = next(U.meshQueue)
 	if not mdl then return end
@@ -509,6 +537,7 @@ function U.ProcessMeshQueue()
 	if U.meshCache[mdl] == nil then U.meshCache[mdl] = BuildBoneVerts(mdl) end
 	if IsValid(ent) and G.Anatomy and G.Anatomy.GetSkeleton then pcall(G.Anatomy.GetSkeleton, ent) end
 end
+
 hook.Add("OnEntityCreated", "ghmpb_meshq", function(ent)
 	if not IsValid(ent) then return end
 	if ent:IsWeapon() then return end
@@ -533,7 +562,10 @@ function U.RefSnapToMesh(ent, pos, nrm, bone)
 	local mdl = ent:GetModel()
 	if not mdl then return pos, nrm end
 	local c = U.meshCache[mdl]
-	if c == nil then c = BuildBoneVerts(mdl) U.meshCache[mdl] = c end
+	if c == nil then
+		c = BuildBoneVerts(mdl)
+		U.meshCache[mdl] = c
+	end
 	if not c then return pos, nrm end
 	bone = bone or U.RefNearestBone(ent, pos)
 	local M = ent:GetBoneMatrix(bone)
@@ -618,7 +650,10 @@ local function BoneFrame(ent, bone)
 	if not m then
 		ent:SetupBones()
 		m = ent:GetBoneMatrix(bone)
-		if not m then c.b[bone] = false return false end
+		if not m then
+			c.b[bone] = false
+			return false
+		end
 	end
 	local o, a = m:GetTranslation(), m:GetAngles()
 	local f, r, u = a:Forward(), a:Right(), a:Up()
@@ -644,7 +679,10 @@ local function Hitboxes(ent)
 			local bone = ent:GetHitBoxBone(hb, set)
 			local mins, maxs = ent:GetHitBoxBounds(hb, set)
 			local group = ent.GetHitBoxHitGroup and ent:GetHitBoxHitGroup(hb, set) or 0
-			if bone and mins and maxs then boxes[#boxes + 1] = { bone, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z, group or 0 } end
+			if bone and mins and maxs then
+				boxes[#boxes + 1] = { bone, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z,
+					group or 0 }
+			end
 		end
 		boxCache[key] = boxes
 	end
@@ -652,13 +690,17 @@ local function Hitboxes(ent)
 		local b = boxes[i]
 		local F = BoneFrame(ent, b[1])
 		if F then
-			list[#list + 1] = { b[1], F, b[2], b[3], b[4], b[5], b[6], b[7], (b[2] + b[5]) * 0.5, (b[3] + b[6]) * 0.5, (b[4] + b[7]) * 0.5, b[8] }
+			list[#list + 1] = { b[1], F, b[2], b[3], b[4], b[5], b[6], b[7], (b[2] + b[5]) * 0.5, (b[3] + b[6]) * 0.5, (b[4] + b[7]) *
+			0.5, b[8] }
 		end
 	end
 	return list
 end
 
-local function Clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end
+local function Clamp(x, a, b)
+	if x < a then return a elseif x > b then return b end
+	return x
+end
 
 local function BoxDist(h, px, py, pz)
 	local F = h[2]
@@ -739,7 +781,10 @@ local function RayBoxes(ent, sx, sy, sz, dx, dy, dz)
 		else
 			local t1, t2 = (h[3] - s1) / d1, (h[6] - s1) / d1
 			local sg = -1
-			if t1 > t2 then t1, t2 = t2, t1 sg = 1 end
+			if t1 > t2 then
+				t1, t2 = t2, t1
+				sg = 1
+			end
 			if t1 > tmin then tmin, axis, sign = t1, 1, sg end
 			if t2 < tmax then tmax = t2 end
 		end
@@ -749,7 +794,10 @@ local function RayBoxes(ent, sx, sy, sz, dx, dy, dz)
 			else
 				local t1, t2 = (h[4] - s2) / d2, (h[7] - s2) / d2
 				local sg = -1
-				if t1 > t2 then t1, t2 = t2, t1 sg = 1 end
+				if t1 > t2 then
+					t1, t2 = t2, t1
+					sg = 1
+				end
 				if t1 > tmin then tmin, axis, sign = t1, 2, sg end
 				if t2 < tmax then tmax = t2 end
 			end
@@ -760,7 +808,10 @@ local function RayBoxes(ent, sx, sy, sz, dx, dy, dz)
 			else
 				local t1, t2 = (h[5] - s3) / d3, (h[8] - s3) / d3
 				local sg = -1
-				if t1 > t2 then t1, t2 = t2, t1 sg = 1 end
+				if t1 > t2 then
+					t1, t2 = t2, t1
+					sg = 1
+				end
 				if t1 > tmin then tmin, axis, sign = t1, 3, sg end
 				if t2 < tmax then tmax = t2 end
 			end
@@ -803,7 +854,10 @@ local function CorpseFrame()
 			local r = e:BoundingRadius() + 4
 			n = n + 1
 			local row = cf[n]
-			if not row then row = {} cf[n] = row end
+			if not row then
+				row = {}
+				cf[n] = row
+			end
 			row[1], row[2], row[3], row[4], row[5] = e, c.x, c.y, c.z, r * r
 			local rp = r + 16
 			if c.x - rp < mnX then mnX = c.x - rp end
@@ -848,7 +902,12 @@ function U.TraceCorpses(start, endpos, ignore)
 		SyncCorpsesNative(list)
 		local ignoreIdx = -1
 		if ignore ~= nil then
-			for i = 1, nList do if list[i] == ignore then ignoreIdx = i break end end
+			for i = 1, nList do
+				if list[i] == ignore then
+					ignoreIdx = i
+					break
+				end
+			end
 		end
 		local hits = N.CorpseQuery(sx, sy, sz, ex, ey, ez, ignoreIdx, corpseCand)
 		if not hits or hits == 0 then return nil end
@@ -893,11 +952,17 @@ end
 
 local function Flat(c, bone)
 	local fl = c.flat
-	if not fl then fl = {} c.flat = fl end
+	if not fl then
+		fl = {}
+		c.flat = fl
+	end
 	local a = fl[bone]
 	if a ~= nil then return a end
 	local list = c[bone]
-	if not list then fl[bone] = false return false end
+	if not list then
+		fl[bone] = false
+		return false
+	end
 	a = {}
 	for i = 1, #list do
 		local v = list[i]
@@ -927,7 +992,10 @@ U.SNAP_REACH2, U.SNAP_LAT2, U.SNAP_MOVE2 = SNAP_REACH2, SNAP_LAT2, SNAP_MOVE2
 local boneInfo = {}
 local function Neighbours(ent, mdl, bone)
 	local bi = boneInfo[mdl]
-	if not bi then bi = {} boneInfo[mdl] = bi end
+	if not bi then
+		bi = {}
+		boneInfo[mdl] = bi
+	end
 	local nb = bi[bone]
 	if nb then return nb end
 	nb = {}
@@ -943,7 +1011,10 @@ function U.SnapToMesh(ent, pos, nrm, bone, force)
 	local mdl = ent:GetModel()
 	if not mdl then return pos, nrm, bone end
 	local c = U.meshCache[mdl]
-	if c == nil then c = BuildBoneVerts(mdl) U.meshCache[mdl] = c end
+	if c == nil then
+		c = BuildBoneVerts(mdl)
+		U.meshCache[mdl] = c
+	end
 	if not c then return pos, nrm, bone end
 	bone = bone or U.NearestBone(ent, pos)
 	local F = BoneFrame(ent, bone)
@@ -954,13 +1025,18 @@ function U.SnapToMesh(ent, pos, nrm, bone, force)
 	if hasN then wx, wy, wz = nrm.x, nrm.y, nrm.z end
 	local function toLocal(Fr)
 		local dx, dy, dz = px - Fr[1], py - Fr[2], pz - Fr[3]
-		return dx * Fr[4] + dy * Fr[5] + dz * Fr[6], dx * Fr[7] + dy * Fr[8] + dz * Fr[9], dx * Fr[10] + dy * Fr[11] + dz * Fr[12],
-			wx * Fr[4] + wy * Fr[5] + wz * Fr[6], wx * Fr[7] + wy * Fr[8] + wz * Fr[9], wx * Fr[10] + wy * Fr[11] + wz * Fr[12]
+		return dx * Fr[4] + dy * Fr[5] + dz * Fr[6], dx * Fr[7] + dy * Fr[8] + dz * Fr[9],
+			dx * Fr[10] + dy * Fr[11] + dz * Fr[12],
+			wx * Fr[4] + wy * Fr[5] + wz * Fr[6], wx * Fr[7] + wy * Fr[8] + wz * Fr[9],
+			wx * Fr[10] + wy * Fr[11] + wz * Fr[12]
 	end
 	local lx, ly, lz, nx, ny, nz = toLocal(F)
 	local bi, bd, bA, bF, bBone = nil, huge, nil, F, bone
 	local a = Flat(c, bone)
-	if a then bi, bd = ScanFlat(a, lx, ly, lz, nx, ny, nz, hasN, nil, huge) bA = a end
+	if a then
+		bi, bd = ScanFlat(a, lx, ly, lz, nx, ny, nz, hasN, nil, huge)
+		bA = a
+	end
 	if not bi or bd > 4 then
 		local nb = Neighbours(ent, mdl, bone)
 		for j = 1, #nb do
@@ -989,8 +1065,11 @@ function U.SnapToMesh(ent, pos, nrm, bone, force)
 		qx, qy, qz = lx - vx * t, ly - vy * t, lz - vz * t
 	end
 	local Fr = bF
-	return Vector(Fr[1] + Fr[4] * qx + Fr[7] * qy + Fr[10] * qz, Fr[2] + Fr[5] * qx + Fr[8] * qy + Fr[11] * qz, Fr[3] + Fr[6] * qx + Fr[9] * qy + Fr[12] * qz),
-		Vector(Fr[4] * vx + Fr[7] * vy + Fr[10] * vz, Fr[5] * vx + Fr[8] * vy + Fr[11] * vz, Fr[6] * vx + Fr[9] * vy + Fr[12] * vz),
+	return
+		Vector(Fr[1] + Fr[4] * qx + Fr[7] * qy + Fr[10] * qz, Fr[2] + Fr[5] * qx + Fr[8] * qy + Fr[11] * qz,
+			Fr[3] + Fr[6] * qx + Fr[9] * qy + Fr[12] * qz),
+		Vector(Fr[4] * vx + Fr[7] * vy + Fr[10] * vz, Fr[5] * vx + Fr[8] * vy + Fr[11] * vz,
+			Fr[6] * vx + Fr[9] * vy + Fr[12] * vz),
 		bBone
 end
 
@@ -1006,12 +1085,17 @@ local MUA = {
 }
 local LAYER = 0.12
 local function Lin(c) return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4 end
-local function Srgb(c) c = math.Clamp(c, 0, 1) return c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055 end
+local function Srgb(c)
+	c = math.Clamp(c, 0, 1)
+	return c <= 0.0031308 and c * 12.92 or 1.055 * c ^ (1 / 2.4) - 0.055
+end
 local function Bands(btype, oxy, hue, absorb, layer)
 	layer = layer or LAYER
 	local m = MUA[btype]
 	local mu = {}
-	if m then mu = m else
+	if m then
+		mu = m
+	else
 		oxy = math.Clamp(oxy or 0.75, 0, 1)
 		for i = 1, 4 do mu[i] = MUA_DEOX[i] + (MUA_OX[i] - MUA_DEOX[i]) * oxy end
 	end
@@ -1030,7 +1114,8 @@ U.DEF_BLOOD, U.DEF_DENSE = "159 13 7", "97 12 7"
 local function ParseRGB(s, def)
 	local r, g, b = string.match(s or "", "(%d+)[%s,;]+(%d+)[%s,;]+(%d+)")
 	if not r then r, g, b = string.match(def, "(%d+) (%d+) (%d+)") end
-	return math.Clamp(tonumber(r) or 0, 0, 255), math.Clamp(tonumber(g) or 0, 0, 255), math.Clamp(tonumber(b) or 0, 0, 255)
+	return math.Clamp(tonumber(r) or 0, 0, 255), math.Clamp(tonumber(g) or 0, 0, 255),
+		math.Clamp(tonumber(b) or 0, 0, 255)
 end
 U.ParseRGB = ParseRGB
 local function LinRGB(s, def)
@@ -1043,6 +1128,7 @@ function U.CustomOn()
 	local cv = G.cv
 	return cv.colCustom ~= nil and cv.colCustom:GetBool()
 end
+
 -- linear thin and dense colours of the player, or nil when the option is off
 function U.CustomColours()
 	if not U.CustomOn() then return nil end
@@ -1082,6 +1168,7 @@ function U.ShaderLook(hue, A, oxy)
 	return { 0.35 * t[1] + 0.65 * t[2], 0.1 * t[1] + 0.9 * t[3], 0.12 * t[3] + 0.88 * t[4] },
 		{ 0.35 * d[1] + 0.65 * d[2], 0.1 * d[1] + 0.9 * d[3], 0.12 * d[3] + 0.88 * d[4] }
 end
+
 local function OkLab(c)
 	local l = 0.4122214708 * c[1] + 0.5363325363 * c[2] + 0.0514459929 * c[3]
 	local m = 0.2119034982 * c[1] + 0.6806995451 * c[2] + 0.1073969566 * c[3]
@@ -1133,6 +1220,7 @@ function U.ShaderFit()
 	cust.fit = { bh, bA, be }
 	return bh, bA, be
 end
+
 -- what the shaders get: the settings' hue and absorption, or with the player's colours on the fitted ones, still fine-tuned
 -- by the Hue / Fresh brightness / Density sliders
 -- (1.26.9c) the 1.26.9c shader pack is built from the readable shader source (the 1.26.6 - 1.26.8 packs came from a
@@ -1172,7 +1260,10 @@ function G.ShaderComp()
 		local rel = "shaders/fxc/" .. (G.ShaderPrefix or "") .. "surfstatic_ps30.vcs"
 		local ok, sz = pcall(function()
 			local s = file.Size(rel, "GAME")
-			if (not s or s < 0) and file.Exists("garrysmod/" .. rel, "BASE_PATH") then s = file.Size("garrysmod/" .. rel, "BASE_PATH") end
+			if (not s or s < 0) and file.Exists("garrysmod/" .. rel, "BASE_PATH") then
+				s = file.Size("garrysmod/" .. rel,
+					"BASE_PATH")
+			end
 			return s
 		end)
 		if not ok then sz = nil end
@@ -1181,10 +1272,15 @@ function G.ShaderComp()
 	end
 	return c and G.SHADER_COMP or NEUTRAL_COMP
 end
+
 -- (1.26.9c) true when the 1.26.9c / 1.26.9d shader pack is installed. The serum flag (+1024 in the material word) and the small
 -- floor-splat stain share need those shaders: with an older pack the flag would be read as a wrong material and the
 -- droplets would look faint, so both stay as in 1.26.9b there
-function G.NewShaders() G.ShaderComp() return G.shaderCompOn == true end
+function G.NewShaders()
+	G.ShaderComp()
+	return G.shaderCompOn == true
+end
+
 function G.BloodHue()
 	local cv = G.cv
 	local h = cv.colHue and cv.colHue:GetFloat() or 0
@@ -1194,6 +1290,7 @@ function G.BloodHue()
 	if fh then return math.Clamp(fh + h + ho, -1, 2) end
 	return math.Clamp(h + ho, -1, 1)
 end
+
 function G.BloodAbsorb()
 	local cv = G.cv
 	local a = (cv.absorb and cv.absorb:GetFloat() or 1) * (G.GPU and G.GPU.FreshAbs and G.GPU.FreshAbs() or 1.85)
@@ -1205,6 +1302,7 @@ function G.BloodAbsorb()
 	if d > 1 then v = math.max(v, math.min(v * d, 1.85 * k)) end
 	return v
 end
+
 -- (1.26.6) the player's own colours are for red blood only: every other blood type (yellow, green, zombie, synth, oil)
 -- gets the plain settings' hue and absorption - the values fitted to bright own colours made zombie and alien blood a
 -- bright orange
@@ -1212,12 +1310,15 @@ function G.BloodHueFor(btype)
 	if (btype or 0) == 0 then return G.BloodHue() end
 	return math.Clamp((G.cv.colHue and G.cv.colHue:GetFloat() or 0) + G.ShaderComp().hue, -1, 1)
 end
+
 function G.BloodAbsorbFor(btype)
 	if (btype or 0) == 0 then return G.BloodAbsorb() end
 	local cv = G.cv
 	local c = G.ShaderComp()
-	return (cv.absorb and cv.absorb:GetFloat() or 1) * (G.GPU and G.GPU.FreshAbs and G.GPU.FreshAbs() or 1.85) * c.abs * (c.other or 1)
+	return (cv.absorb and cv.absorb:GetFloat() or 1) * (G.GPU and G.GPU.FreshAbs and G.GPU.FreshAbs() or 1.85) * c.abs *
+		(c.other or 1)
 end
+
 -- (1.26.6) blood darkens as it clots and ages (deoxygenation, methaemoglobin). The shaders darken the dried crust on
 -- their own, but wet and clotted blood keeps the fresh absorption - with bright fresh colours an old pool stayed bright
 -- scarlet for ever. Over the clotting time the absorption goes from the fresh value to at least the default physical
@@ -1227,9 +1328,10 @@ function G.AgedAbsorb(btype)
 	local k = math.max(G.cv.colDry and G.cv.colDry:GetFloat() or 1, 0.3) ^ -1.5
 	local c = G.ShaderComp()
 	local aged = 1.85 * k * c.abs
-	if c.ageMax then aged = math.min(aged, fresh * c.ageMax) end   -- (1.26.10e)
+	if c.ageMax then aged = math.min(aged, fresh * c.ageMax) end -- (1.26.10e)
 	return fresh, math.max(fresh, aged)
 end
+
 -- (1.26.6) how much wetter fresh blood looks than the Wetness setting says (the shaders' wetness, which only acts on the
 -- wet film): thin films, splatter and runs keep the look of a liquid - glossy, deep red, not a dry stain - while the blood
 -- is fresh. Full until 40 % of the clotting time, then fading out, gone once it has clotted
@@ -1240,18 +1342,21 @@ function G.FreshWet(age)
 	local x = math.Clamp(((age or 0) / math.max(G.CoagTime and G.CoagTime() or 180, 5) - 0.4) / 0.6, 0, 1)
 	return 1 + (fw - 1) * (1 - x * x * (3 - 2 * x))
 end
+
 -- how far blood of this (volume-weighted) age has aged, 0..1 over the clotting time
 function G.AgeFrac(age)
 	if not age or age <= 0 then return 0 end
 	local x = math.Clamp(age / math.max(G.CoagTime and G.CoagTime() or 180, 5), 0, 1)
 	return x * x * (3 - 2 * x)
 end
+
 -- absorption for blood that has aged f (0..1)
 function G.AbsorbAged(btype, f)
 	local fresh, aged = G.AgedAbsorb(btype)
 	if f <= 0 or aged <= fresh * 1.001 then return fresh end
 	return fresh * (aged / fresh) ^ math.min(f, 1)
 end
+
 -- shine (multiplier of the reflections and highlights) of blood that has dried dry drying times: wet and clotted blood
 -- keep their full shine, dried blood loses most of it (f, the clotting, is not used any more: pools that lost shine as
 -- they clotted looked matte next to their fresh streams)
@@ -1259,9 +1364,11 @@ function G.ShineAged(f, dry)
 	local d = math.Clamp(((dry or 0) - 0.15) / 1.6, 0, 1)
 	return 1 - 0.65 * d * d * (3 - 2 * d)
 end
+
 -- the same for world blood of a given age (s): dry from the clotting time on
 function G.ShineAt(age)
-	return G.ShineAged(0, math.max((age or 0) - (G.CoagTime and G.CoagTime() or 180), 0) / math.max(G.DryTime and G.DryTime() or 240, 5))
+	return G.ShineAged(0,
+		math.max((age or 0) - (G.CoagTime and G.CoagTime() or 180), 0) / math.max(G.DryTime and G.DryTime() or 240, 5))
 end
 
 local colCache, colKey = {}, nil
@@ -1272,7 +1379,8 @@ local function Colour(btype, oxy, refR, dense)
 	local custom = (btype or 0) == 0 and U.CustomColours() ~= nil
 	local key = hue .. "|" .. absorb .. (custom and ("|" .. cust.s1 .. "|" .. cust.s2) or "")
 	if key ~= colKey then colCache, colKey = {}, key end
-	local ck = (btype or 0) * 100000 + math.floor(math.Clamp(oxy or 0.75, 0, 1) * 20 + 0.5) * 1000 + math.floor(refR) + (dense and 0.5 or 0)
+	local ck = (btype or 0) * 100000 + math.floor(math.Clamp(oxy or 0.75, 0, 1) * 20 + 0.5) * 1000 + math.floor(refR) +
+		(dense and 0.5 or 0)
 	local c = colCache[ck]
 	if c then return c[1], c[2], c[3] end
 	local r, g, b = Bands(btype or 0, oxy, hue, absorb)
@@ -1291,6 +1399,7 @@ local function Colour(btype, oxy, refR, dense)
 end
 -- the colour of blood (sRGB 0-255, its red channel near refR at the default settings): thin blood, spray, mist
 function U.BloodColour(btype, oxy, refR) return Colour(btype, oxy, refR, false) end
+
 -- (1.26.6) the same for a body of blood (Lite pools, 3D bursts): the player's dense colour when theirs are on
 function U.BloodDense(btype, oxy, refR) return Colour(btype, oxy, refR, true) end
 
@@ -1319,8 +1428,13 @@ end
 -- brown pools. (The new types' values are tuned for the absorption the shaders get with the 1.26.10 pack, ~5 for the
 -- blood types other than red: blue, purple and synth come out as bright as yellow and red pools.)
 U.MUA4 = {
-	[1] = { 0.5, 0.42, 0.6, 20.0 }, [2] = { 5.0, 8.0, 1.0, 9.0 }, [3] = { 10.0, 3.5, 7.0, 22.0 },
-	[4] = { 0.9, 0.75, 0.42, 0.3 }, [5] = { 25.8, 18.8, 21.0, 52.3 }, [6] = { 12.0, 8.0, 2.2, 0.28 }, [7] = { 3.5, 0.32, 14.0, 0.45 },
+	[1] = { 0.5, 0.42, 0.6, 20.0 },
+	[2] = { 5.0, 8.0, 1.0, 9.0 },
+	[3] = { 10.0, 3.5, 7.0, 22.0 },
+	[4] = { 0.9, 0.75, 0.42, 0.3 },
+	[5] = { 25.8, 18.8, 21.0, 52.3 },
+	[6] = { 12.0, 8.0, 2.2, 0.28 },
+	[7] = { 3.5, 0.32, 14.0, 0.45 },
 }
 local RED_DEOX4, RED_OX4 = { 12.0, 2.4 * 0.8, 28.0 * 5.0, 40.0 * 6.0 }, { 8.0, 0.35 * 0.8, 24.0 * 5.0, 26.0 * 6.0 }
 local MUS4 = { 1.54, 1.54, 1.14, 1.72 }
@@ -1337,7 +1451,8 @@ local function HueMul(h) return math.exp(-1.6 * h), math.exp(-0.3 * h), math.exp
 local fluidCache, fluidKey = {}, nil
 local function FluidKey()
 	local cv = G.cv
-	return tostring(G.BloodHueFor and G.BloodHueFor(0)) .. "|" .. tostring(G.BloodAbsorbFor and G.BloodAbsorbFor(0)) .. "|"
+	return tostring(G.BloodHueFor and G.BloodHueFor(0)) ..
+		"|" .. tostring(G.BloodAbsorbFor and G.BloodAbsorbFor(0)) .. "|"
 		.. tostring(G.BloodAbsorbFor and G.BloodAbsorbFor(1)) .. "|" .. tostring(cv.colHue and cv.colHue:GetFloat())
 end
 -- the body colour (linear albedo, as the drop shader shades it: Kubelka-Munk over the chord with the Saunderson surface
@@ -1346,7 +1461,8 @@ function U.FluidAlbedo(bt, oxy, chord)
 	bt = bt or 0
 	local key = FluidKey()
 	if key ~= fluidKey then fluidCache, fluidKey = {}, key end
-	local ck = bt * 100000 + math.floor(math.Clamp(oxy or 0.75, 0, 1) * 20 + 0.5) * 1000 + math.floor(math.Clamp(chord or 2, 0.01, 99) * 10 + 0.5)
+	local ck = bt * 100000 + math.floor(math.Clamp(oxy or 0.75, 0, 1) * 20 + 0.5) * 1000 +
+		math.floor(math.Clamp(chord or 2, 0.01, 99) * 10 + 0.5)
 	local c = fluidCache[ck]
 	if c then return c[1], c[2], c[3] end
 	local A = G.BloodAbsorbFor and G.BloodAbsorbFor(bt) or 1.85
@@ -1368,6 +1484,7 @@ function U.FluidAlbedo(bt, oxy, chord)
 	fluidCache[ck] = c
 	return c[1], c[2], c[3]
 end
+
 -- the same as sRGB 0-255, times k (the lighting of what draws it: 1.4 for the game's own lit materials - the bursts' and
 -- the mist's lighting is ~0.7 of the light the drop shader puts on its drops)
 function U.FluidColour255(bt, oxy, chord, k)
@@ -1375,6 +1492,7 @@ function U.FluidColour255(bt, oxy, chord, k)
 	k = k or 1.4
 	return Srgb(r * k) * 255, Srgb(g * k) * 255, Srgb(b * k) * 255
 end
+
 -- absorbance per mm (r, g, b) of a thin film of this blood seen through (the screen): Beer-Lambert in the 4 bands
 function U.FluidAbsorb3(bt, oxy, d)
 	d = d or 0.06
@@ -1387,6 +1505,7 @@ function U.FluidAbsorb3(bt, oxy, d)
 	local tr, tg, tb = 0.35 * T[1] + 0.65 * T[2], 0.1 * T[1] + 0.9 * T[3], 0.12 * T[3] + 0.88 * T[4]
 	return -math.log(math.max(tr, 1e-6)) / d, -math.log(math.max(tg, 1e-6)) / d, -math.log(math.max(tb, 1e-6)) / d
 end
+
 -- what Lua-drawn blood should follow: the shaders' colours while they draw the blood, Lite's own otherwise
 function U.ShaderColours() return not (G.Lite and G.Lite.on) end
 
