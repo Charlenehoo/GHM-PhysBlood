@@ -119,6 +119,15 @@ end
 
 local function ApplyBody(e)
 	local ent = e.ent
+	-- delegation point: a listener may return another entity to map this body onto
+	-- a clientside stand-in (First Person Body). Without a return value nothing changes.
+	---@class GHMPHistoryContext
+	---@field ent Entity
+	local ctx = { ent = ent }
+	local overrideEnt = hook.Run("ghmpb_history_body", ctx)
+	if overrideEnt then
+		ent = overrideEnt
+	end
 	if not IsValid(ent) then return true end
 	if ent:IsDormant() then return false end
 	if U.EnsureBones then U.EnsureBones(ent) end
