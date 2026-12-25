@@ -258,8 +258,8 @@ net.Receive("ghmpb_hit", function()
 	end
 	if ent:GetPos():DistToSqr(EyePos()) > (G.LIVE_RANGE + 1500) ^ 2 then G.DiagCount("net: hit too far away") return end
 	-- delegation point: a listener may return (ent, pos, dir) to map this hit onto
-	-- a clientside stand-in entity (First Person Body). Without return values
-	-- nothing changes.
+	-- a clientside stand-in entity (First Person Body). All three must be returned
+	-- to replace the hit; without a complete tuple nothing changes.
 	---@class GHMPHitContext
 	---@field ent Entity
 	---@field pos Vector
@@ -284,14 +284,8 @@ net.Receive("ghmpb_hit", function()
 		entIdx = entIdx
 	}
 	local overrideEnt, overridePos, overrideDir = hook.Run("ghmpb_hit_entity", hit)
-	if overrideEnt then
-		ent = overrideEnt
-	end
-	if overridePos then
-		pos = overridePos
-	end
-	if overrideDir then
-		dir = overrideDir
+	if overrideEnt and overridePos and overrideDir then
+		ent, pos, dir = overrideEnt, overridePos, overrideDir
 	end
 	local ok, err = pcall(G.Wounds.OnHit, ent, pos, dir, dmg, dmgtype, hg, fatal, IsValid(attacker) and attacker or nil, nil, blastPos, nil, entIdx, pairID)
 	if not ok then G.DiagCount("error: OnHit") G.Diag.lastError = tostring(err) ErrorNoHalt("[GHMPB] OnHit: " .. tostring(err) .. "\n") end
