@@ -92,14 +92,53 @@ W.BloodLeft = Left
 
 local hitPlumeFlt = {}
 
+--- Prefer a supplied GHMPResolvedHit over another surface trace. The resolved
+--- bone is looked up by name on the final entity so redirects and FPB stand-ins
+--- can share the same Player-side bone name. Without a resolved hit the old
+--- EntitySurface + SnapToMesh path remains the fallback.
+---@param ent Entity
+---@param pos Vector
+---@param dir Vector
+---@param hitgroup integer|nil
+---@param shot boolean
+---@param resolved GHMPResolvedHit|nil
+---@return Vector surf
+---@return Vector nrm
+---@return integer|nil bone
+---@return boolean fromResolved
+local function ResolveHitSurface(ent, pos, dir, hitgroup, shot, resolved)
+	if type(resolved) == "table" and isvector(resolved.pos) and resolved.boneName then
+		local surf = Vector(resolved.pos)
+		local nrm = resolved.normal
+		if not isvector(nrm) and isvector(dir) then
+			local length = dir:Length()
+			if length > 1e-8 then nrm = Vector(-dir.x / length, -dir.y / length, -dir.z / length) end
+		end
+		if not isvector(nrm) then nrm = Vector(0, 0, 1) end
+
+		local bone
+		if ent.LookupBone then
+			local found = ent:LookupBone(resolved.boneName)
+			if type(found) == "number" and found >= 0 then bone = found end
+		end
+		if bone == nil and U.NearestBone then
+			bone = U.NearestBone(ent, surf, shot and hitgroup or nil)
+		end
+		return surf, nrm, bone, true
+	end
+
+	local surf, nrm, hitBone = U.EntitySurface(ent, pos, dir)
+	local bone = hitBone or U.NearestBone(ent, surf, shot and hitgroup or nil)
+	return surf, nrm, bone, false
+end
+
 -- (1.26.6) the spatter of a bullet through a body that no longer bleeds (long dead, or drained): back spatter and the
 -- traced back plume, and if it goes through the exit spray and exit plume - at 45 % strength, no new wound bleeding
-function W.SpatterOnly(ent, pos, dir, dmg, dmgtype, hitgroup, attacker, btype, S)
+function W.SpatterOnly(ent, pos, dir, dmg, dmgtype, hitgroup, attacker, btype, S, resolved)
 	local Fo = G.Forensic
 	if not Fo or not Fo.Ballistic or not Fo.ExitPlume or not IsValid(ent) or not dir then return end
-	local surf, nrm, hitBone = U.EntitySurface(ent, pos, dir)
+	local surf, nrm, bone = ResolveHitSurface(ent, pos, dir, hitgroup, true, resolved)
 	if not surf or not nrm then return end
-	local bone = hitBone or U.NearestBone(ent, surf, hitgroup)
 	local region = A.RegionFromHit(ent, bone, hitgroup)
 	local bal, balE = Fo.Ballistic(dmg, dmgtype, attacker)
 	-- (1.26.10) a drained body still takes the bullet's holes (cl_holes.lua)
@@ -702,7 +741,7 @@ function W.RadialStreaks(fp, up, dir, n, oxy, btype)
 	return n
 end
 
-function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, blastPos, worldDone, entIdx)
+function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, blastPos, worldDone, entIdx, resolved)
 	if (not entIdx or entIdx <= 0) and IsValid(ent) then entIdx = ent:EntIndex() end
 	if G.Render and G.Render.Redirect then ent = G.Render.Redirect(ent, entIdx) end
 	if not G.cv.enable:GetBool() then return end
@@ -711,7 +750,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 			timer.Simple(0.03,
 				function()
 					W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry + 1, blastPos, worldDone,
-						entIdx)
+						entIdx, resolved)
 				end)
 		end
 		return
@@ -736,7 +775,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 			timer.Simple(0.03,
 				function()
 					W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, (retry or 0) + 1, blastPos,
-						worldDone, entIdx)
+						worldDone, entIdx, resolved)
 				end)
 			return
 		end
@@ -749,7 +788,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 		if fatal then W.OnDeath(ent, nil, nil, nil, entIdx) end
 		-- (1.26.6) a long-dead or drained body still throws blood when a bullet goes through it (it does not bleed again)
 		if bit.band(dmgtype or 0, bit.bor(DMG_BULLET, DMG_BUCKSHOT, DMG_SNIPER, DMG_AIRBOAT)) ~= 0 and not worldDone then
-			W.SpatterOnly(ent, pos, dir, dmg, dmgtype, hitgroup, attacker, btype, S)
+			W.SpatterOnly(ent, pos, dir, dmg, dmgtype, hitgroup, attacker, btype, S, resolved)
 		end
 		return
 	end
@@ -849,8 +888,7 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 		return
 	end
 	local shot = bit.band(dmgtype, bit.bor(DMG_BULLET, DMG_BUCKSHOT, DMG_SNIPER, DMG_AIRBOAT)) ~= 0
-	local surf, nrm, hitBone = U.EntitySurface(ent, pos, dir)
-	local bone = hitBone or U.NearestBone(ent, surf, shot and hitgroup or nil)
+	local surf, nrm, bone, fromResolved = ResolveHitSurface(ent, pos, dir, hitgroup, shot, resolved)
 	local region = A.RegionFromHit(ent, bone, hitgroup)
 	if region == A.HEAD and G.VAT then G.VAT.mute = true end -- (1.26.8) no fluid bursts from a head hit (see below)
 	local trauma = A.Trauma[region] or A.Trauma[A.OTHER]
@@ -860,8 +898,8 @@ function W.OnHit(ent, pos, dir, dmg, dmgtype, hitgroup, fatal, attacker, retry, 
 	local pen = A.IsPenetrating(dmgtype)
 	local blunt = A.IsBlunt(dmgtype)
 	local blast = bit.band(dmgtype, DMG_BLAST) ~= 0 or blastPos ~= nil
-	surf, nrm, bone = U.SnapToMesh(ent, surf, nrm, bone, true)
-	if W.HitDebug then W.HitDebug(ent, pos, dir, bone, surf, nrm, hitBone ~= nil) end
+	if not fromResolved then surf, nrm, bone = U.SnapToMesh(ent, surf, nrm, bone, true) end
+	if W.HitDebug then W.HitDebug(ent, pos, dir, bone, surf, nrm, fromResolved) end
 	local lp, ln = U.BoneToLocal(ent, bone, surf, nrm)
 	if not lp then
 		bone = nil

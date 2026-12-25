@@ -311,12 +311,14 @@ net.Receive("ghmpb_hit", function()
 		blastPos = blastPos,
 		entIdx = entIdx
 	}
-	local overrideEnt, overridePos, overrideDir = hook.Run("ghmpb_hit_entity", hit)
+	-- A listener may additionally return GHMPB.ResolvedHit data as a fourth
+	-- value. OnHit then uses that bone/surface instead of tracing the target.
+	local overrideEnt, overridePos, overrideDir, resolvedHit = hook.Run("ghmpb_hit_entity", hit)
 	if overrideEnt and overridePos and overrideDir then
 		ent, pos, dir = overrideEnt, overridePos, overrideDir
 	end
 	local ok, err = pcall(G.Wounds.OnHit, ent, pos, dir, dmg, dmgtype, hg, fatal, IsValid(attacker) and attacker or nil,
-		nil, blastPos, nil, entIdx)
+		nil, blastPos, nil, entIdx, resolvedHit)
 	if not ok then
 		G.DiagCount("error: OnHit")
 		G.Diag.lastError = tostring(err)

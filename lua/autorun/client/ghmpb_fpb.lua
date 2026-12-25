@@ -17,13 +17,20 @@
 	    shrunk; this includes head and BodyExclusive arm bones)
 	  - otherwise -> Body, at the original pos/dir (no positional remap)
 
+	Hit routing uses GHMPB.ResolvedHit: it resolves the Player bone from the
+	server's damage position and hitgroup against Player hitboxes, without a
+	second util.TraceLine. The same GHMPResolvedHit is passed back to W.OnHit as
+	an optional fourth hook return value, so the final target uses the resolved
+	bone name instead of re-tracing the Body prop.
+
 	The mappable hand-bone set is owned by FPB. Only Mappable bones are switched
 	between Body and FpbHands by name; IsHandBoneMappable / MappableStatic are
 	the remap promise. Other shrunk Body bones are handled through
 	IsBodyBoneHidden instead of a hand-region name list.
 
 	PhysBlood emits five delegation points:
-	  - ghmpb_hit_entity(hit): returns (ent, pos, dir); the tuple is all-or-nothing
+	  - ghmpb_hit_entity(hit): returns (ent, pos, dir, resolved); the entity tuple
+	    is all-or-nothing, resolved is an optional GHMPResolvedHit
 	  - ghmpb_death_entity(death): returns an override entity
 	  - ghmpb_rag_entity(ctx): notification before the ragdoll handover
 	  - ghmpb_history_body(ctx): returns the entity used for catch-up blood
@@ -232,44 +239,24 @@ local function bodyOf(ent)
 	return rawBody()
 end
 
--- Resolve the player-side hit bone and surface exactly like W.OnHit does, so the
--- hand boundary is applied to the same bone the blood effects would use.
----@param player Player
----@param hit GHMPHitContext
----@return integer? bone
----@return Vector? surf
-local function playerHit(player, hit)
-	local G = GHMPB
-	local U = G and G.U
-	if not (U and U.EntitySurface) then return nil end
-	if U.EnsureBones then U.EnsureBones(player) end
-	local surf, nrm, hitBone = U.EntitySurface(player, hit.pos, hit.dir)
-	if not surf then return nil end
-	local shot = bit.band(hit.dmgtype or 0, bit.bor(DMG_BULLET, DMG_BUCKSHOT, DMG_SNIPER, DMG_AIRBOAT)) ~= 0
-	local bone = hitBone
-	if not bone and U.NearestBone then bone = U.NearestBone(player, surf, shot and hit.hg or nil) end
-	if not bone then return nil end
-	if U.SnapToMesh then surf, nrm, bone = U.SnapToMesh(player, surf, nrm, bone, true) end
-	if not surf or not bone then return nil end
-	return bone, surf
-end
-
 -- Carry the hit to fpbHands through the hit bone's local frame: the same local
 -- position and direction on the same-named fpbHands bone are the two hits'
 -- conjugation. Returns nil when this is not a mappable hand hit, so the caller
 -- can fall back to Body.
 ---@param player Player
 ---@param hit GHMPHitContext
----@param bone integer
----@param surf Vector
+---@param resolved GHMPResolvedHit
 ---@return Entity? handEnt
 ---@return Vector? pos
 ---@return Vector? dir
-local function mapHandHit(player, hit, bone, surf)
+---@return GHMPResolvedHit? handResolved
+local function mapHandHit(player, hit, resolved)
+	local bone = resolved.bone
+	local surf = resolved.pos
 	local fpb = FirstPersonBody
 	if not (fpb and fpb.GetHands) then return nil end
 	if not (fpb.IsHandBoneMappable and fpb:IsHandBoneMappable(player, bone)) then return nil end
-	local name = player.GetBoneName and player:GetBoneName(bone)
+	local name = resolved.boneName or (player.GetBoneName and player:GetBoneName(bone))
 	if not name then return nil end
 	local fpbHands = rawHands()
 	if not fpbHands then return nil end
@@ -285,7 +272,18 @@ local function mapHandHit(player, hit, bone, surf)
 	local wpos, wdir = U.BoneToWorld(fpbHands, handBone, lp, ld)
 	if not isFiniteVector(wpos) or not isFiniteVector(wdir) then return nil end
 	if not seedType(fpbHands, player) then return nil end
-	return fpbHands, wpos, wdir
+	---@type GHMPResolvedHit
+	local handResolved = {
+		ent = fpbHands,
+		bone = handBone,
+		boneName = name,
+		pos = Vector(wpos),
+		normal = nil,
+		hitgroup = resolved.hitgroup or 0,
+		hitbox = nil,
+		source = resolved.source or "nearest",
+	}
+	return fpbHands, wpos, wdir, handResolved
 end
 
 local function mapBoneByName(source, target, bone)
@@ -517,6 +515,7 @@ end
 ---@return Entity? ent
 ---@return Vector? pos
 ---@return Vector? dir
+---@return GHMPResolvedHit? resolved
 local function onGMBHHitEntity(hit)
 	local ent = hit.ent
 	if not IsValid(ent) or ent ~= LocalPlayer() then return nil end
@@ -525,39 +524,25 @@ local function onGMBHHitEntity(hit)
 		return nil
 	end
 	if not canMap(ent) then return nil end
-	local bone, surf = playerHit(ent, hit)
-	local handEnt, handPos, handDir
-	if bone and surf then handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf) end
-	local hiddenPlayer = bone ~= nil and isBodyBoneHidden(ent, bone)
-	local body = bodyOf(ent)
-	local bodyBone, bodySurf, bodyHidden, bodyBoneName
-	if IsValid(body) and (diagHits or (not handEnt and not hiddenPlayer)) then
-		bodyBone, bodySurf = playerHit(body, hit)
-		if bodyBone then
-			bodyHidden = isBodyBoneHidden(body, bodyBone)
-			bodyBoneName = body.GetBoneName and body:GetBoneName(bodyBone) or "?"
-		end
-	end
+	local G = GHMPB
+	local resolver = G and G.ResolvedHit
+	local resolved = resolver and resolver.Resolve(ent, hit.pos, hit.dir, hit.hg)
+	if not resolved then return nil end
+	local bone = resolved.bone
+	local handEnt, handPos, handDir, handResolved = mapHandHit(ent, hit, resolved)
+	local hiddenPlayer = isBodyBoneHidden(ent, bone)
 	if diagHits then
-		local name = bone and ent.GetBoneName and ent:GetBoneName(bone) or "nil"
 		print(string.format(
-			"[GHMPB][FPB] hit hg=%s playerBone=%s(%s) handsMap=%s hidden=%s bodyBone=%s(%s) bodyHidden=%s",
-			tostring(hit.hg), tostring(bone), tostring(name), tostring(IsValid(handEnt)), tostring(hiddenPlayer),
-			tostring(bodyBone), tostring(bodyBoneName), tostring(bodyHidden)))
+			"[GHMPB][FPB] hit hg=%s bone=%s(%s) source=%s handsMap=%s hidden=%s",
+			tostring(hit.hg), tostring(bone), tostring(resolved.boneName), tostring(resolved.source),
+			tostring(IsValid(handEnt)), tostring(hiddenPlayer)))
 	end
-	if handEnt then return handEnt, handPos, handDir end
-	if hiddenPlayer then return nil end
+	if handEnt then return handEnt, handPos, handDir, handResolved end
+	if hiddenPlayer then return ent, hit.pos, hit.dir, resolved end
+	local body = bodyOf(ent)
 	if not IsValid(body) then return nil end
-	-- The Body shares Player's model, but hidden bones keep their hitboxes and
-	-- can capture the Body-side surface lookup. Re-resolve on the Body before
-	-- choosing it; a hidden BodyBone must go to Hands or Player instead.
-	if bodyBone and bodySurf and bodyHidden then
-		local bodyHandEnt, bodyHandPos, bodyHandDir = mapHandHit(ent, hit, bodyBone, bodySurf)
-		if bodyHandEnt then return bodyHandEnt, bodyHandPos, bodyHandDir end
-		return nil
-	end
 	if not seedType(body, ent) then return nil end
-	return body, hit.pos, hit.dir
+	return body, hit.pos, hit.dir, resolved
 end
 
 hook.Add("ghmpb_hit_entity", "ghmpb_fpb", onGMBHHitEntity)
