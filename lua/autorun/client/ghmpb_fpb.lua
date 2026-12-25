@@ -529,16 +529,16 @@ local function onGMBHHitEntity(hit)
 	local handEnt, handPos, handDir
 	if bone and surf then handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf) end
 	local hiddenPlayer = bone ~= nil and isBodyBoneHidden(ent, bone)
-	if diagHits then
-		local body = rawBody()
-		local bodyBone, bodyHidden, bodyBoneName
-		if IsValid(body) then
-			bodyBone = playerHit(body, hit)
-			if bodyBone then
-				bodyHidden = isBodyBoneHidden(body, bodyBone)
-				bodyBoneName = body.GetBoneName and body:GetBoneName(bodyBone) or "?"
-			end
+	local body = bodyOf(ent)
+	local bodyBone, bodySurf, bodyHidden, bodyBoneName
+	if IsValid(body) and (diagHits or (not handEnt and not hiddenPlayer)) then
+		bodyBone, bodySurf = playerHit(body, hit)
+		if bodyBone then
+			bodyHidden = isBodyBoneHidden(body, bodyBone)
+			bodyBoneName = body.GetBoneName and body:GetBoneName(bodyBone) or "?"
 		end
+	end
+	if diagHits then
 		local name = bone and ent.GetBoneName and ent:GetBoneName(bone) or "nil"
 		print(string.format(
 			"[GHMPB][FPB] hit hg=%s playerBone=%s(%s) handsMap=%s hidden=%s bodyBone=%s(%s) bodyHidden=%s",
@@ -547,8 +547,15 @@ local function onGMBHHitEntity(hit)
 	end
 	if handEnt then return handEnt, handPos, handDir end
 	if hiddenPlayer then return nil end
-	local body = bodyOf(ent)
 	if not IsValid(body) then return nil end
+	-- The Body shares Player's model, but hidden bones keep their hitboxes and
+	-- can capture the Body-side surface lookup. Re-resolve on the Body before
+	-- choosing it; a hidden BodyBone must go to Hands or Player instead.
+	if bodyBone and bodySurf and bodyHidden then
+		local bodyHandEnt, bodyHandPos, bodyHandDir = mapHandHit(ent, hit, bodyBone, bodySurf)
+		if bodyHandEnt then return bodyHandEnt, bodyHandPos, bodyHandDir end
+		return nil
+	end
 	if not seedType(body, ent) then return nil end
 	return body, hit.pos, hit.dir
 end
