@@ -66,6 +66,7 @@ local MAX_IMPACT_RECORDS = 256
 
 local impactRecords = {}
 local replayingImpact = false
+local diagHits = false
 
 local function isFiniteNumber(n)
 	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -525,11 +526,27 @@ local function onGMBHHitEntity(hit)
 	end
 	if not canMap(ent) then return nil end
 	local bone, surf = playerHit(ent, hit)
-	if bone and surf then
-		local handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf)
-		if handEnt then return handEnt, handPos, handDir end
+	local handEnt, handPos, handDir
+	if bone and surf then handEnt, handPos, handDir = mapHandHit(ent, hit, bone, surf) end
+	local hiddenPlayer = bone ~= nil and isBodyBoneHidden(ent, bone)
+	if diagHits then
+		local body = rawBody()
+		local bodyBone, bodyHidden, bodyBoneName
+		if IsValid(body) then
+			bodyBone = playerHit(body, hit)
+			if bodyBone then
+				bodyHidden = isBodyBoneHidden(body, bodyBone)
+				bodyBoneName = body.GetBoneName and body:GetBoneName(bodyBone) or "?"
+			end
+		end
+		local name = bone and ent.GetBoneName and ent:GetBoneName(bone) or "nil"
+		print(string.format(
+			"[GHMPB][FPB] hit hg=%s playerBone=%s(%s) handsMap=%s hidden=%s bodyBone=%s(%s) bodyHidden=%s",
+			tostring(hit.hg), tostring(bone), tostring(name), tostring(IsValid(handEnt)), tostring(hiddenPlayer),
+			tostring(bodyBone), tostring(bodyBoneName), tostring(bodyHidden)))
 	end
-	if bone and isBodyBoneHidden(ent, bone) then return nil end
+	if handEnt then return handEnt, handPos, handDir end
+	if hiddenPlayer then return nil end
 	local body = bodyOf(ent)
 	if not IsValid(body) then return nil end
 	if not seedType(body, ent) then return nil end
@@ -679,3 +696,15 @@ concommand.Add("ghmpb_fpb_diag", function()
 		end
 	end
 end, nil, "Diagnose GHM PhysBlood FPB hidden/mappable APIs and wound locations")
+
+concommand.Add("ghmpb_fpb_trace", function(_, _, args)
+	local arg = args and args[1]
+	if arg == "on" then
+		diagHits = true
+	elseif arg == "off" then
+		diagHits = false
+	else
+		diagHits = not diagHits
+	end
+	print("[GHMPB][FPB] hit trace " .. (diagHits and "ON" or "OFF"))
+end, nil, "Trace GHM PhysBlood FPB hit bone and target decisions")
