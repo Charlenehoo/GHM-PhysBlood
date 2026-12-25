@@ -707,6 +707,12 @@ function E.Impact(ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, r
 	end
 	local d = E.Get(ent, true)
 	if not d then return false end
+	-- Let the First Person Body compat record this impact for replay on another
+	-- representation. Only clientside props and the local player can belong to
+	-- an FPB hand representation, so keep the hook out of other entities' impacts.
+	if ent:GetClass() == "C_PhysPropClientside" or ent == LocalPlayer() then
+		hook.Run("ghmpb_impact", ent, pos, normal, vel, radiusU, volume, kind, spin, stretch, residue, bone, extra)
+	end
 	if (kind or 0) == 0 and vel and normal and G.U and G.U.SplatShape then vel, stretch = G.U.SplatShape(vel, normal, stretch) end
 	local list = d.impacts
 	local nI = #list
