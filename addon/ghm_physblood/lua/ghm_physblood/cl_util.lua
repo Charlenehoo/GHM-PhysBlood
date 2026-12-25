@@ -775,7 +775,7 @@ local function Hitboxes(ent)
 			local bone = ent:GetHitBoxBone(hb, set)
 			local mins, maxs = ent:GetHitBoxBounds(hb, set)
 			local group = ent.GetHitBoxHitGroup and ent:GetHitBoxHitGroup(hb, set) or 0
-			if bone and mins and maxs then boxes[#boxes + 1] = { bone, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z, group or 0 } end
+			if bone and mins and maxs then boxes[#boxes + 1] = { bone, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z, group or 0, hb } end
 		end
 		boxCache[key] = boxes
 	end
@@ -783,11 +783,12 @@ local function Hitboxes(ent)
 		local b = boxes[i]
 		local F = BoneFrame(ent, b[1])
 		if F then
-			list[#list + 1] = { b[1], F, b[2], b[3], b[4], b[5], b[6], b[7], (b[2] + b[5]) * 0.5, (b[3] + b[6]) * 0.5, (b[4] + b[7]) * 0.5, b[8] }
+			list[#list + 1] = { b[1], F, b[2], b[3], b[4], b[5], b[6], b[7], (b[2] + b[5]) * 0.5, (b[3] + b[6]) * 0.5, (b[4] + b[7]) * 0.5, b[8], b[9] }
 		end
 	end
 	return list
 end
+U.Hitboxes = Hitboxes
 
 local function Clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end
 
