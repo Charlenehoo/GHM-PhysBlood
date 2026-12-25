@@ -11,13 +11,13 @@
 	    Its model and skeleton differ from the player model.
 
 	Blood targets the currently visible arm representation:
-	  - IsHandBone(player, bone) == true -> fpbHands, with the hit point and ray
-	    direction carried by the hit bone's local frame (same bone name on both
-	    skeletons)
+	  - IsHandBoneMappable(player, bone) == true -> fpbHands, with the hit point
+	    and ray direction carried by the hit bone's local frame
 	  - otherwise -> Body, at the original pos/dir (no positional remap)
 
-	The hand boundary is owned by FirstPersonBody:IsHandBone(player, bone), so the
-	blood addon does not duplicate FPB's hand-bone list.
+	The mappable hand-bone set is owned by FPB. Only Mappable bones are switched
+	between Body and FpbHands by name; IsHandBoneStatic is the wider visual
+	hand region (it can include BodyExclusive bones) and is not a remap promise.
 
 	PhysBlood emits five delegation points:
 	  - ghmpb_hit_entity(hit): returns (ent, pos, dir); the tuple is all-or-nothing
@@ -32,7 +32,8 @@
 	the player before the normal player -> ragdoll handover. fpbHands uses a
 	different model, so its E-domain textures cannot be transferred. Its wound,
 	emitter and hole records are remapped by bone name, and its surface blood is
-	regenerated on the player by replaying recorded E.Impact calls.
+	regenerated on the player by replaying recorded E.Impact calls for Mappable
+	bones only.
 
 	When the visible arm representation changes, FirstPersonBody emits
 	FirstPersonBody.HandBoneVisibilityChanged. This listener moves hand-bone
@@ -55,6 +56,15 @@ local MAX_IMPACT_RECORDS = 256
 
 local impactRecords = {}
 local replayingImpact = false
+
+local function isFiniteNumber(n)
+	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function isFiniteVector(v)
+	if not v then return false end
+	return isFiniteNumber(v.x) and isFiniteNumber(v.y) and isFiniteNumber(v.z)
+end
 
 local function seedType(target, player)
 	local G = GHMPB
@@ -105,11 +115,14 @@ local function replayHandImpacts(target, player)
 		for _, rec in ipairs(impactRecords) do
 			if not rec.applied[target] then
 				local bone = target.LookupBone and target:LookupBone(rec.bone)
-				if bone then
+				if bone and isFiniteVector(rec.lp) then
 					local wpos, wnrm = U.BoneToWorld(target, bone, rec.lp, rec.ln)
-					if wpos and E.Impact(target, wpos, wnrm, rec.vel, rec.radius, rec.volume, rec.kind, rec.spin, rec.stretch,
-							rec.residue, bone, rec.extra) then
-						rec.applied[target] = true
+					if isFiniteVector(wpos) then
+						if wnrm and not isFiniteVector(wnrm) then wnrm = nil end
+						if E.Impact(target, wpos, wnrm, rec.vel, rec.radius, rec.volume, rec.kind, rec.spin, rec.stretch,
+								rec.residue, bone, rec.extra) then
+							rec.applied[target] = true
+						end
 					end
 				end
 			end
@@ -126,6 +139,8 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 	local fpb = FirstPersonBody
 	local player = LocalPlayer()
 	if not (U and U.BoneToLocal and IsValid(ent) and IsValid(player) and player:Alive() and pos) then return end
+	if not isFiniteVector(pos) then return end
+	if not (fpb and fpb.IsHandBoneMappableStatic) then return end
 	local hands = rawHands()
 	local isHands = ent == hands and hands ~= nil
 	if not isHands and ent ~= rawBody() and ent ~= player then return end
@@ -134,13 +149,14 @@ local function onGMBPImpact(ent, pos, normal, vel, radiusU, volume, kind, spin, 
 		bone = U.NearestBone(ent, pos)
 	end
 	if not bone then return end
-	if not isHands then
-		if not (fpb and fpb.IsHandBoneStatic and fpb:IsHandBoneStatic(ent, bone)) then return end
-	end
+	if not fpb:IsHandBoneMappableStatic(ent, bone) then return end
 	local name = ent.GetBoneName and ent:GetBoneName(bone)
 	if not name or name == "__INVALIDBONE__" then return end
 	local lp, ln = U.BoneToLocal(ent, bone, pos, normal)
-	if not lp then return end
+	if not isFiniteVector(lp) then return end
+	if ln and not isFiniteVector(ln) then ln = nil end
+	if normal and not isFiniteVector(normal) then normal = nil end
+	if vel and not isFiniteVector(vel) then vel = nil end
 	local rec = {
 		bone = name,
 		lp = Vector(lp),
@@ -211,8 +227,14 @@ end
 ---@return Vector? dir
 local function mapHandHit(player, hit, bone, surf)
 	local fpb = FirstPersonBody
-	if not (fpb and fpb.GetHands and fpb.IsHandBone) then return nil end
-	if not fpb:IsHandBone(player, bone) then return nil end
+	if not (fpb and fpb.GetHands) then return nil end
+	if fpb.IsHandBoneMappable then
+		if not fpb:IsHandBoneMappable(player, bone) then return nil end
+	elseif fpb.IsHandBone then
+		if not fpb:IsHandBone(player, bone) then return nil end
+	else
+		return nil
+	end
 	local name = player.GetBoneName and player:GetBoneName(bone)
 	if not name then return nil end
 	local fpbHands = rawHands()
@@ -222,11 +244,12 @@ local function mapHandHit(player, hit, bone, surf)
 	local G = GHMPB
 	local U = G and G.U
 	if not (U and U.BoneToLocal and U.BoneToWorld) then return nil end
+	if not isFiniteVector(surf) or not isFiniteVector(hit.dir) then return nil end
 	if U.EnsureBones then U.EnsureBones(fpbHands) end
 	local lp, ld = U.BoneToLocal(player, bone, surf, hit.dir)
-	if not lp or not ld then return nil end
+	if not isFiniteVector(lp) or not isFiniteVector(ld) then return nil end
 	local wpos, wdir = U.BoneToWorld(fpbHands, handBone, lp, ld)
-	if not wpos or not wdir then return nil end
+	if not isFiniteVector(wpos) or not isFiniteVector(wdir) then return nil end
 	if not seedType(fpbHands, player) then return nil end
 	return fpbHands, wpos, wdir
 end
@@ -267,8 +290,10 @@ end
 
 local function isActiveHandBone(player, bone)
 	local fpb = FirstPersonBody
-	if not (fpb and fpb.IsHandBone and type(bone) == "number") then return false end
-	return fpb:IsHandBone(player, bone) == true
+	if type(bone) ~= "number" then return false end
+	if fpb and fpb.IsHandBoneMappable then return fpb:IsHandBoneMappable(player, bone) == true end
+	if fpb and fpb.IsHandBone then return fpb:IsHandBone(player, bone) == true end
+	return false
 end
 
 local function moveBodyBlood(source, target, player, onlyActiveHandBones)
