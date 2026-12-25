@@ -4,6 +4,13 @@ local V = G.VAT
 local U = G.U
 local floor, min, max = math.floor, math.min, math.max
 
+local function IsFiniteVector(v)
+	if not v then return false end
+	return type(v.x) == "number" and v.x == v.x and v.x ~= math.huge and v.x ~= -math.huge
+		and type(v.y) == "number" and v.y == v.y and v.y ~= math.huge and v.y ~= -math.huge
+		and type(v.z) == "number" and v.z == v.z and v.z ~= math.huge and v.z ~= -math.huge
+end
+
 V.DIR = "data_static/ghmpb/vat/"
 V.effects = V.effects or {}
 V.inst = V.inst or {}
@@ -529,9 +536,9 @@ function V.Draw()
 					end
 					if IsValid(it.ent) and it.lpos and U.BoneToWorld then
 						local wp, wd = U.BoneToWorld(it.ent, it.bone, it.lpos, it.ldir)
-						if wp then
+						if IsFiniteVector(wp) then
 							it.pos = wp
-							if wd and wd:LengthSqr() > 1e-4 then
+							if IsFiniteVector(wd) and wd:LengthSqr() > 1e-4 then
 								wd:Normalize()
 								local ang = wd:Angle()
 								ang:RotateAroundAxis(wd, it.roll or 0)
@@ -541,7 +548,10 @@ function V.Draw()
 					end
 				end
 				local m = e.meshes[f]
-				if m and e.frames[f].t > 0 then
+				if not IsFiniteVector(it.pos) then
+					V.stats.badPos = (V.stats.badPos or 0) + 1
+					table.remove(list, i)
+				elseif m and e.frames[f].t > 0 then
 					ApplyLight(it)
 					render.SetMaterial(Mat(it.btype))
 					M:Identity()
@@ -816,6 +826,7 @@ concommand.Add("ghmpb_vat_info", function()
 	MsgN(string.format("[GHMPB] VAT bursts: %s, data %s | effects ready %d of %d (%d frames) | playing %d | 3D drops %d | spawned %d, skipped %d, load errors %d",
 		cvOn:GetBool() and "on" or "off", V.Installed() and "installed" or "not installed", ready, total, frames, #V.inst,
 		V.stats.drops3d or 0, V.stats.spawned, V.stats.skipped, V.stats.loadErrors))
+	if (V.stats.badPos or 0) > 0 then MsgN(string.format("    skipped non-finite VAT samples: %d", V.stats.badPos)) end
 	for n, e in pairs(V.effects) do if e.err then MsgN("    " .. n .. ": " .. e.err) end end
 end, nil, "GHM PhysBlood: the VAT blood bursts")
 
