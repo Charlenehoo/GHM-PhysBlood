@@ -111,6 +111,13 @@ local function ResolveHitSurface(ent, pos, dir, hitgroup, shot, resolved)
 		if bone == nil and U.NearestBone then
 			bone = U.NearestBone(ent, surf, shot and hitgroup or nil)
 		end
+		-- The server damage position can sit on a hitbox rather than the visible
+		-- skinned mesh. Snap only the surface to the mesh; the routing bone was
+		-- already chosen above and is not re-resolved with a trace.
+		if U.SnapToMesh then
+			local snapped, snappedNrm, snappedBone = U.SnapToMesh(ent, surf, nrm, bone, true)
+			if snapped then surf, nrm, bone = snapped, snappedNrm or nrm, snappedBone or bone end
+		end
 		return surf, nrm, bone, true
 	end
 
