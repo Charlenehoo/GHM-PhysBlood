@@ -629,3 +629,53 @@ local function onFPBFirstPersonActiveChanged(player, change)
 end
 
 hook.Add("FirstPersonBody.FirstPersonActiveChanged", "ghmpb_fpb", onFPBFirstPersonActiveChanged)
+
+concommand.Add("ghmpb_fpb_diag", function()
+	local fpb = FirstPersonBody
+	local player = LocalPlayer()
+	local body = fpb and fpb.GetBody and fpb:GetBody() or nil
+	local hands = fpb and fpb.GetHands and fpb:GetHands() or nil
+	local active = fpb and fpb.IsFirstPersonActive and fpb:IsFirstPersonActive(player) or false
+	local disabled = GetConVar("fpb_disabled")
+	local boneCount = IsValid(player) and player:GetBoneCount() or 0
+	print(string.format(
+		"[GHMPB][FPB] installed=%s active=%s body=%s hands=%s disabled=%s playerBones=%d bodyModel=%s",
+		tostring(fpb ~= nil), tostring(active), tostring(IsValid(body)), tostring(IsValid(hands)),
+		tostring(disabled and disabled:GetBool() or false), boneCount,
+		tostring(IsValid(body) and body:GetModel() or "nil")))
+	if not IsValid(player) then return end
+	if fpb and fpb.IsBodyBoneHidden and fpb.IsHandBoneMappable then
+		local hidden, staticHidden, mapped, mappedStatic = {}, {}, {}, {}
+		for i = 0, boneCount - 1 do
+			local name = player:GetBoneName(i)
+			if fpb:IsBodyBoneHidden(player, i) then hidden[#hidden + 1] = name end
+			if fpb.IsBodyBoneHiddenStatic and fpb:IsBodyBoneHiddenStatic(player, i) then
+				staticHidden[#staticHidden + 1] = name
+			end
+			if fpb:IsHandBoneMappable(player, i) then mapped[#mapped + 1] = name end
+			if fpb.IsHandBoneMappableStatic and fpb:IsHandBoneMappableStatic(player, i) then
+				mappedStatic[#mappedStatic + 1] = name
+			end
+		end
+		print("[GHMPB][FPB] hidden(" .. #hidden .. "): " .. table.concat(hidden, ", "))
+		print("[GHMPB][FPB] hiddenStatic(" .. #staticHidden .. "): " .. table.concat(staticHidden, ", "))
+		print("[GHMPB][FPB] mappable(" .. #mapped .. "): " .. table.concat(mapped, ", "))
+		print("[GHMPB][FPB] mappableStatic(" .. #mappedStatic .. "): " .. table.concat(mappedStatic, ", "))
+	end
+	local W = GHMPB and GHMPB.Wounds
+	for _, slot in ipairs({ { "player", player }, { "body", body }, { "hands", hands } }) do
+		local ent = slot[2]
+		local b = IsValid(ent) and W and W.bodies and W.bodies[ent]
+		if b then
+			local bones = {}
+			for _, w in ipairs(b.wounds) do
+				local name = ent.GetBoneName and ent:GetBoneName(w.bone) or "?"
+				bones[#bones + 1] = name .. "(" .. string.format("%.1f", w.S or 0) .. ")"
+			end
+			print(string.format("[GHMPB][FPB] %s wounds=%d emitters=%d %s", slot[1], #b.wounds, #b.emitters,
+				table.concat(bones, ", ")))
+		else
+			print(string.format("[GHMPB][FPB] %s no blood body", slot[1]))
+		end
+	end
+end, nil, "Diagnose GHM PhysBlood FPB hidden/mappable APIs and wound locations")
